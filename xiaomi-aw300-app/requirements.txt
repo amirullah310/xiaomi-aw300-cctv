@@ -1,0 +1,27 @@
+# python-miio bergantung pada `netifaces`, yang tidak punya wheel untuk Python 3.10+ di Windows
+# (pip mencoba mengompilasinya dan gagal). `netifaces-plus` menyediakan modul `netifaces` yang sama.
+# Cara pasang:
+#   pip install -r requirements.txt
+#   pip install --no-deps python-miio
+opencv-python
+netifaces-plus
+# dependensi python-miio 0.5.12 (selain netifaces)
+PyYAML>=5,<7
+android_backup>=0,<1
+appdirs>=1,<2
+attrs
+click>=8
+construct>=2.10.56,<3.0.0
+croniter>=1
+cryptography>=35
+defusedxml>=0,<1
+importlib_metadata>=1,<2
+micloud
+pytz
+tqdm>=4,<5
+zeroconf>=0,<1
+
+# YOLO (detect.py). PyTorch versi GPU harus dari index PyTorch, jadi pasang terpisah:
+#   pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128
+#   pip install ultralytics
+# (diuji: torch 2.11.0+cu128, ultralytics 8.4.220, GTX 1650)

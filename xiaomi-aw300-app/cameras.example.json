@@ -1,0 +1,20 @@
+[
+  {
+    "id": "aw300",
+    "name": "AW300 Teras",
+    "stream": "aw300_live",
+    "model": "mxiang.camera.mod13",
+    "did": "<ID perangkat>",
+    "ip": "<IP kamera>",
+    "token": "<32 karakter hex dari token extractor>"
+  },
+  {
+    "id": "c200-ruang",
+    "name": "C200 Ruang Tamu",
+    "stream": "c200_live",
+    "model": "chuangmi.camera.046c04",
+    "did": "<ID perangkat>",
+    "ip": "<IP kamera>",
+    "token": "<token>"
+  }
+]

@@ -1,0 +1,7 @@
+# Salin ke go2rtc.yaml. Bagian `xiaomi:` diisi otomatis oleh go2rtc setelah login akun Xiaomi
+# lewat web UI go2rtc (http://localhost:1984). Jangan commit go2rtc.yaml.
+xiaomi:
+  "<USER_ID>": V1:<diisi otomatis oleh go2rtc>
+streams:
+  # AW300 hanya stabil dengan subtype=1
+  aw300_live: xiaomi://<USER_ID>:sg@<IP_KAMERA>?did=<DID>&model=mxiang.camera.mod13&subtype=1

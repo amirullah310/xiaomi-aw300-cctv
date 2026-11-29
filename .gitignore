@@ -1,0 +1,30 @@
+# Rahasia & konfigurasi lokal
+.env
+**/cameras.json
+**/tokens.json
+**/go2rtc.yaml
+**/go2rtc.yaml.bak
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.pyc
+
+# Binary & model (unduh sendiri)
+*.exe
+*.pt
+
+# Output runtime
+**/detections/
+**/snapshot.jpg
+
+# Dashboard (Node)
+node_modules/
+**/dashboard/dist/
+
+# Editor / OS
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store

@@ -1,0 +1,93 @@
+# xiaomi-aw300-cctv
+
+Dashboard CCTV lokal untuk kamera Xiaomi (diuji pada **Xiaomi Outdoor Camera AW300**): live stream lewat go2rtc, kontrol kamera lewat MIoT, dan deteksi objek dengan YOLO11.
+
+## Fitur
+
+- **Live stream** dari kamera Xiaomi via [go2rtc](https://github.com/AlexxIT/go2rtc) (RTSP lokal), disajikan sebagai MJPEG
+- **Deteksi objek YOLO11** (GPU kalau tersedia), satu model dipakai bergantian oleh semua kamera
+- **Kontrol kamera** (properti, alarm) lewat MIoT dengan [python-miio](https://github.com/rytilahti/python-miio)
+- **Galeri snapshot** otomatis saat objek tertentu terdeteksi (default: `person`)
+- **Riwayat deteksi** per menit
+- **Dashboard web** React + Vite + Tailwind di `http://localhost:8765`
+- Mendukung **banyak kamera** lewat `cameras.json`
+
+## Arsitektur
+
+```
+Kamera Xiaomi ──(cloud/P2P)──> go2rtc ──RTSP lokal──> server.py (OpenCV + YOLO) ──> Dashboard React
+       ▲                                                   │
+       └──────────────── MIoT (python-miio, token) ────────┘
+```
+
+- **Video**: go2rtc memakai login akun Xiaomi (disimpan di `go2rtc.yaml`), bukan token MIoT.
+- **Kontrol**: python-miio memakai token MIoT 32 hex per kamera.
+
+## Struktur
+
+```
+AW300_SETUP.md               panduan setup lengkap per fase
+xiaomi-aw300-app/
+├── server.py                backend FastAPI (stream, YOLO, kontrol, galeri)
+├── dashboard/               frontend React + TypeScript (Vite)
+├── detect.py                deteksi YOLO standalone (jendela OpenCV)
+├── app.py                   kontrol kamera via MIoT (CLI)
+├── stream_reader.py         pembaca stream RTSP
+├── update_tokens.py         perbarui IP + token di cameras.json
+├── test_rtsp.py             tes cepat koneksi RTSP
+├── start_dashboard.bat      jalankan go2rtc + server + buka browser
+├── cameras.example.json     contoh daftar kamera
+└── go2rtc.example.yaml      contoh konfigurasi go2rtc
+```
+
+## Instalasi (Windows)
+
+Kebutuhan: Python 3.12, Node.js, (opsional) GPU NVIDIA.
+
+```bash
+cd xiaomi-aw300-app
+python -m venv .venv
+.venv\Scripts\activate
+
+pip install -r requirements.txt
+pip install --no-deps python-miio        # netifaces diganti netifaces-plus
+pip install fastapi uvicorn
+
+# PyTorch GPU (sesuaikan versi CUDA), lalu ultralytics
+pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128
+pip install ultralytics
+```
+
+Build dashboard:
+
+```bash
+cd dashboard
+npm install
+npm run build
+```
+
+Unduh `go2rtc.exe` dari [rilis go2rtc](https://github.com/AlexxIT/go2rtc/releases) dan letakkan di `xiaomi-aw300-app/`. Model `yolo11n.pt` diunduh otomatis saat pertama dipakai.
+
+## Konfigurasi
+
+1. **go2rtc**: salin `go2rtc.example.yaml` menjadi `go2rtc.yaml`, jalankan `go2rtc.exe`, lalu login akun Xiaomi lewat web UI go2rtc (`http://localhost:1984`).
+   > AW300 hanya stabil dengan `subtype=1`. Kualitas lain sering timeout.
+2. **Token MIoT**: ambil dengan [Xiaomi-cloud-tokens-extractor](https://github.com/PiotrMachowski/Xiaomi-cloud-tokens-extractor), lalu:
+   ```bash
+   .venv\Scripts\python.exe update_tokens.py tokens.json
+   ```
+3. **Kamera**: salin `cameras.example.json` menjadi `cameras.json` dan sesuaikan isinya (atau biarkan dibuat otomatis dari `.env` berisi `CAMERA_IP` dan `CAMERA_TOKEN`).
+
+> Token AW300 berubah setiap kamera reboot. Kalau kontrol MIoT timeout tetapi kamera masih merespons `hello`, ambil ulang token.
+
+## Menjalankan
+
+```bash
+xiaomi-aw300-app\start_dashboard.bat
+```
+
+Lalu buka `http://localhost:8765`.
+
+## Keamanan
+
+File berikut berisi kredensial dan **tidak di-commit** (sudah ada di `.gitignore`): `.env`, `cameras.json`, `tokens.json`, `go2rtc.yaml`. Jangan bagikan token MIoT atau string `V1:...` milik go2rtc.

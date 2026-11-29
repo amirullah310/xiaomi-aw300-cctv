@@ -1,0 +1,534 @@
+"""
+Backend dashboard CCTV (banyak kamera Xiaomi).
+
+Satu proses untuk:
+  - membaca stream go2rtc (RTSP lokal) tiap kamera dan menyajikannya sebagai MJPEG
+  - menjalankan YOLO (satu model, dipakai bergantian oleh semua kamera; GPU kalau ada)
+  - mengontrol kamera lewat MIoT (python-miio), sesuai model yang dikenal
+  - galeri snapshot di folder detections/
+  - menyajikan dashboard React (dashboard/dist) di http://localhost:8765
+
+Daftar kamera ada di cameras.json (dibuat otomatis dari .env saat pertama jalan).
+Script ini TIDAK menulis go2rtc.yaml. go2rtc harus sudah berjalan.
+Jalankan: .venv\\Scripts\\python.exe server.py
+"""
+import os
+import subprocess
+import sys
+
+# Sembunyikan peringatan decoder H.265 (lihat app.py untuk alasannya).
+if "OPENCV_FFMPEG_LOGLEVEL" not in os.environ:
+    env = dict(os.environ, OPENCV_FFMPEG_LOGLEVEL="-8")
+    sys.exit(subprocess.call([sys.executable, *sys.argv], env=env))
+
+import asyncio
+import json
+import re
+import threading
+import time
+import urllib.request
+from collections import Counter, deque
+from datetime import datetime
+from pathlib import Path
+
+import cv2
+import torch
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import FileResponse, Response, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from miio import MiotDevice
+from pydantic import BaseModel, Field
+from ultralytics import YOLO
+
+from stream_reader import LatestFrame
+
+BASE_DIR = Path(__file__).resolve().parent
+SNAPSHOT_DIR = BASE_DIR / "detections"
+DIST_DIR = BASE_DIR / "dashboard" / "dist"
+CAMERAS_FILE = BASE_DIR / "cameras.json"
+SNAPSHOT_DIR.mkdir(exist_ok=True)
+
+GO2RTC_API = os.environ.get("GO2RTC_API", "http://127.0.0.1:1984")
+GO2RTC_RTSP = os.environ.get("GO2RTC_RTSP", "rtsp://127.0.0.1:8554")
+MODEL_NAME = os.environ.get("YOLO_MODEL", "yolo11n.pt")
+PORT = int(os.environ.get("DASHBOARD_PORT", "8765"))
+ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+
+
+# ------------------------------------------------------------ konfigurasi
+
+def read_env(path=BASE_DIR / ".env"):
+    if not path.exists():
+        return {}
+    out = {}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        key, sep, value = line.strip().partition("=")
+        if sep and key and not key.startswith("#"):
+            out[key] = value
+    return out
+
+
+def load_cameras():
+    """Baca cameras.json. Kalau belum ada, buat dari .env (setup satu kamera AW300 sebelumnya)."""
+    if not CAMERAS_FILE.exists():
+        env = read_env()
+        if not env.get("CAMERA_IP"):
+            sys.exit("cameras.json belum ada dan .env tidak berisi CAMERA_IP. Lihat cameras.example.json.")
+        cams = [{
+            "id": "aw300",
+            "name": "AW300",
+            "stream": "aw300_live",
+            "model": "mxiang.camera.mod13",
+            "did": env.get("CAMERA_DID", ""),
+            "ip": env["CAMERA_IP"],
+            "token": env.get("CAMERA_TOKEN", ""),
+        }]
+        CAMERAS_FILE.write_text(json.dumps(cams, indent=2), encoding="utf-8")
+        print("cameras.json dibuat dari .env")
+    cams = json.loads(CAMERAS_FILE.read_text(encoding="utf-8"))
+    seen = set()
+    for c in cams:
+        if not ID_RE.match(c.get("id", "")):
+            sys.exit(f"cameras.json: id kamera tidak valid: {c.get('id')!r} (huruf kecil/angka/-/_)")
+        if c["id"] in seen:
+            sys.exit(f"cameras.json: id kamera dobel: {c['id']}")
+        seen.add(c["id"])
+        if not c.get("stream"):
+            sys.exit(f"cameras.json: kamera {c['id']} belum punya 'stream' (nama stream di go2rtc)")
+    return cams
+
+
+# ---------------------------------------------------------------- MIoT
+
+# Pemetaan properti per model: nama -> (siid, piid, tipe). Model lain: kontrol tidak tersedia.
+# Sumber AW300: https://home.miot-spec.com/spec/mxiang.camera.mod13
+MODEL_PROPS = {
+    "mxiang.camera.mod13": {
+        "props": {
+            "night_vision": (2, 3, int),   # 0 hitam-putih, 1 smart, 2 full color
+            "recording": (2, 7, int),      # 0 selalu, 1 saat gerakan, 2 tidak
+            "indicator": (4, 1, bool),     # lampu indikator
+            "alarm_auto": (4, 4, bool),    # saklar alarm suara+lampu (pengaturan)
+            "motion": (5, 1, bool),        # motion detection
+        },
+        "ranges": {"night_vision": (0, 2), "recording": (0, 2)},
+        "alarm": (4, 1, 3),                # siid, aiid play, aiid stop
+    },
+}
+
+
+class MiotControl:
+    """Status kamera dibaca di thread background; endpoint GET hanya mengembalikan cache."""
+
+    def __init__(self, ip, token, spec, interval=10.0):
+        self.spec = spec
+        self.dev = MiotDevice(ip=ip, token=token, timeout=5)
+        self.lock = threading.Lock()  # python-miio tidak thread-safe
+        self.state = {"online": False, "supported": True, "values": {}, "updated_at": 0,
+                      "error": "belum dibaca"}
+        self.interval = interval
+        threading.Thread(target=self._poll, daemon=True).start()
+
+    def _poll(self):
+        while True:
+            self.refresh()
+            time.sleep(self.interval)
+
+    def refresh(self):
+        props = self.spec["props"]
+        req = [{"did": name, "siid": s, "piid": p} for name, (s, p, _) in props.items()]
+        try:
+            with self.lock:
+                res = self.dev.get_properties(req, property_getter="get_properties", max_properties=10)
+            values = {r["did"]: props[r["did"]][2](r["value"])
+                      for r in res if r.get("code") == 0 and r["did"] in props}
+            self.state = {"online": True, "supported": True, "values": values,
+                          "updated_at": time.time() * 1000}
+        except Exception as e:
+            # Simpan nilai terakhir supaya UI tetap menampilkan sesuatu saat kamera sesaat tidak merespons.
+            self.state = {**self.state, "online": False, "error": str(e)}
+
+    def set(self, name, value):
+        props = self.spec["props"]
+        if name not in props:
+            raise KeyError(name)
+        if name in self.spec["ranges"]:
+            lo, hi = self.spec["ranges"][name]
+            if not lo <= int(value) <= hi:
+                raise ValueError(f"{name} harus {lo}..{hi}")
+        siid, piid, typ = props[name]
+        with self.lock:
+            res = self.dev.set_property_by(siid, piid, typ(value))
+        if res and res[0].get("code", 0) != 0:
+            raise RuntimeError(f"kamera menolak (code {res[0]['code']})")
+        self.state["values"][name] = typ(value)
+
+    def alarm(self, action):
+        siid, play, stop = self.spec["alarm"]
+        with self.lock:
+            self.dev.call_action_by(siid, play if action == "play" else stop)
+
+
+# ------------------------------------------------------------ YOLO bersama
+
+class YoloConfig(BaseModel):
+    enabled: bool = True
+    conf: float = Field(0.4, ge=0.05, le=0.95)
+    classes: list[str] = []        # kosong = semua kelas
+    save_snapshots: bool = True
+    save_class: str = "person"
+    cooldown: float = Field(10, ge=1, le=3600)
+
+
+class SharedYolo:
+    """Satu model untuk semua kamera. Inferensi dikunci supaya aman dipakai banyak thread."""
+
+    def __init__(self):
+        self.use_gpu = torch.cuda.is_available()
+        self.device = 0 if self.use_gpu else "cpu"
+        self.device_name = torch.cuda.get_device_name(0) if self.use_gpu else "CPU"
+        self.model = YOLO(MODEL_NAME)
+        self.names = self.model.names
+        self.config = YoloConfig()
+        self.lock = threading.Lock()
+
+    def class_ids(self):
+        if not self.config.classes:
+            return None
+        lookup = {n: i for i, n in self.names.items()}
+        return [lookup[c] for c in self.config.classes if c in lookup] or None
+
+    def predict(self, frame):
+        with self.lock:
+            return self.model.predict(frame, device=self.device,
+                                      quantize=16 if self.use_gpu else None,
+                                      conf=self.config.conf, classes=self.class_ids(),
+                                      verbose=False)[0]
+
+
+# ---------------------------------------------------------------- kamera
+
+def snapshot_name(cam_id, label):
+    return f"{cam_id}__{datetime.now():%Y%m%d_%H%M%S}_{label}.jpg"
+
+
+class CameraWorker:
+    def __init__(self, cfg, yolo: SharedYolo):
+        self.cfg = cfg
+        self.id = cfg["id"]
+        self.yolo = yolo
+        self.reader = LatestFrame(f"{GO2RTC_RTSP}/{cfg['stream']}")
+        spec = MODEL_PROPS.get(cfg.get("model", ""))
+        if spec and cfg.get("ip") and cfg.get("token"):
+            self.miot = MiotControl(cfg["ip"], cfg["token"], spec)
+        else:
+            self.miot = None
+            reason = ("model belum didukung" if not spec else "ip/token belum diisi di cameras.json")
+            self.miot_state = {"online": False, "supported": False, "values": {}, "updated_at": 0,
+                               "error": reason}
+        self.lock = threading.Lock()
+        self.jpeg = None
+        self.jpeg_id = 0
+        self.viewers = 0          # koneksi MJPEG yang terbuka
+        self.last_view = 0.0      # terakhir frame.jpg diminta
+        self.fps = 0.0
+        self.counts = {}
+        self.history = deque(maxlen=3600)  # (timestamp, Counter) maks 1 sampel/detik, 60 menit
+        self.last_save = 0.0
+        self.width = self.height = 0
+        threading.Thread(target=self._loop, daemon=True).start()
+
+    @property
+    def camera_state(self):
+        return self.miot.state if self.miot else self.miot_state
+
+    def _loop(self):
+        last_id = 0
+        last_hist = 0.0
+        while True:
+            frame, fid = self.reader.get_with_id()
+            if frame is None or fid == last_id:
+                time.sleep(0.01)
+                continue
+            last_id = fid
+            self.height, self.width = frame.shape[:2]
+            cfg = self.yolo.config
+            counts = Counter()
+            out = frame
+            record = cfg.enabled
+            if cfg.enabled:
+                t0 = time.time()
+                result = self.yolo.predict(frame)
+                dt = max(time.time() - t0, 1e-3)
+                self.fps = 0.9 * self.fps + 0.1 * (1 / dt) if self.fps else 1 / dt
+                counts = Counter(self.yolo.names[int(c)] for c in result.boxes.cls)
+                out = result.plot()
+                if (cfg.save_snapshots and cfg.save_class and counts.get(cfg.save_class)
+                        and time.time() - self.last_save >= cfg.cooldown):
+                    self.last_save = time.time()
+                    cv2.imwrite(str(SNAPSHOT_DIR / snapshot_name(self.id, cfg.save_class)), out)
+            else:
+                self.fps = 0.0
+
+            jpeg = None
+            # encode JPEG hanya kalau ada yang menonton (MJPEG atau frame.jpg dalam 5 detik terakhir)
+            if self.viewers > 0 or time.time() - self.last_view < 5:
+                ok, buf = cv2.imencode(".jpg", out, [cv2.IMWRITE_JPEG_QUALITY, 80])
+                jpeg = buf.tobytes() if ok else None
+            with self.lock:
+                self.counts = dict(counts)
+                if jpeg is not None:
+                    self.jpeg = jpeg
+                    self.jpeg_id += 1
+            now = time.time()
+            if record and now - last_hist >= 1:
+                last_hist = now
+                self.history.append((now, counts))
+
+    def latest_jpeg(self):
+        with self.lock:
+            return self.jpeg, self.jpeg_id
+
+    def snapshot(self):
+        frame = self.reader.get()
+        if frame is None:
+            return None
+        name = snapshot_name(self.id, "manual")
+        cv2.imwrite(str(SNAPSHOT_DIR / name), frame)
+        return name
+
+    def per_minute(self, minutes=30):
+        """Jumlah maksimum per kelas yang terlihat bersamaan di tiap menit.
+        Menit tanpa sampel sama sekali (server belum jalan / YOLO mati) -> counts None."""
+        now = time.time()
+        start = int(now // 60) * 60 - (minutes - 1) * 60
+        buckets = [{"t": start + i * 60, "counts": None} for i in range(minutes)]
+        for ts, counts in list(self.history):
+            idx = int((ts - start) // 60)
+            if 0 <= idx < minutes:
+                b = buckets[idx]
+                if b["counts"] is None:
+                    b["counts"] = Counter()
+                for k, v in counts.items():
+                    b["counts"][k] = max(b["counts"][k], v)
+        return [{"t": b["t"] * 1000, "counts": None if b["counts"] is None else dict(b["counts"])}
+                for b in buckets]
+
+    def summary(self, go2rtc_streams):
+        st = self.camera_state
+        return {
+            "id": self.id,
+            "name": self.cfg.get("name", self.id),
+            "model": self.cfg.get("model", ""),
+            "ip": self.cfg.get("ip", ""),
+            "stream": self.cfg["stream"],
+            "stream_configured": go2rtc_streams is not None and self.cfg["stream"] in go2rtc_streams,
+            "online": self.reader.online,
+            "fps": round(self.reader.fps, 1),
+            "width": self.width,
+            "height": self.height,
+            "yolo_fps": round(self.fps, 1),
+            "counts": self.counts,
+            "controls": {"supported": st["supported"], "online": st["online"]},
+        }
+
+
+CAMERA_CONFIGS = load_cameras()
+yolo = SharedYolo()
+cameras: dict[str, CameraWorker] = {c["id"]: CameraWorker(c, yolo) for c in CAMERA_CONFIGS}
+
+
+def get_cam(cam_id) -> CameraWorker:
+    cam = cameras.get(cam_id)
+    if not cam:
+        raise HTTPException(404, f"kamera tidak dikenal: {cam_id}")
+    return cam
+
+
+# ------------------------------------------------------------------- API
+
+app = FastAPI(title="CCTV Dashboard")
+
+
+def go2rtc_streams():
+    try:
+        with urllib.request.urlopen(f"{GO2RTC_API}/api/streams", timeout=1) as r:
+            return json.load(r)
+    except Exception:
+        return None
+
+
+@app.get("/api/system")
+def system():
+    streams = go2rtc_streams()
+    return {
+        "go2rtc": {"running": streams is not None},
+        "yolo": {"device": yolo.device_name, "gpu": yolo.use_gpu, "model": MODEL_NAME,
+                 "enabled": yolo.config.enabled},
+        "cameras": [c.summary(streams) for c in cameras.values()],
+        "time": time.time() * 1000,
+    }
+
+
+@app.get("/api/cameras/{cam_id}/state")
+def camera_state(cam_id: str):
+    return get_cam(cam_id).camera_state
+
+
+class PropValue(BaseModel):
+    value: int | bool
+
+
+@app.put("/api/cameras/{cam_id}/props/{name}")
+def camera_set(cam_id: str, name: str, body: PropValue):
+    cam = get_cam(cam_id)
+    if not cam.miot:
+        raise HTTPException(400, f"kontrol tidak tersedia: {cam.camera_state['error']}")
+    try:
+        cam.miot.set(name, body.value)
+        return cam.miot.state
+    except KeyError:
+        raise HTTPException(404, f"properti tidak dikenal: {name}")
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    except Exception as e:
+        raise HTTPException(502, f"MIoT gagal: {e}")
+
+
+@app.post("/api/cameras/{cam_id}/alarm/{action}")
+def camera_alarm(cam_id: str, action: str):
+    cam = get_cam(cam_id)
+    if action not in ("play", "stop"):
+        raise HTTPException(404, "aksi harus play atau stop")
+    if not cam.miot:
+        raise HTTPException(400, f"kontrol tidak tersedia: {cam.camera_state['error']}")
+    try:
+        cam.miot.alarm(action)
+        return {"ok": True, "action": action}
+    except Exception as e:
+        raise HTTPException(502, f"MIoT gagal: {e}")
+
+
+@app.get("/api/cameras/{cam_id}/stream.mjpeg")
+async def mjpeg(cam_id: str):
+    cam = get_cam(cam_id)
+
+    async def gen():
+        cam.viewers += 1
+        try:
+            last = 0
+            while True:
+                jpeg, jid = cam.latest_jpeg()
+                if jpeg is None or jid == last:
+                    await asyncio.sleep(0.02)
+                    continue
+                last = jid
+                yield (b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: "
+                       + str(len(jpeg)).encode() + b"\r\n\r\n" + jpeg + b"\r\n")
+        finally:
+            cam.viewers -= 1
+
+    return StreamingResponse(gen(), media_type="multipart/x-mixed-replace; boundary=frame",
+                             headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/cameras/{cam_id}/frame.jpg")
+def frame_jpg(cam_id: str):
+    """Satu frame terbaru. Dipakai grid semua kamera supaya tidak menahan koneksi terbuka
+    (browser membatasi ~6 koneksi per server; satu MJPEG = satu koneksi)."""
+    cam = get_cam(cam_id)
+    cam.last_view = time.time()
+    jpeg, _ = cam.latest_jpeg()
+    if jpeg is None or not cam.reader.online:
+        raise HTTPException(503, "belum ada frame")
+    return Response(jpeg, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/cameras/{cam_id}/history")
+def camera_history(cam_id: str, minutes: int = 30):
+    return get_cam(cam_id).per_minute(max(5, min(minutes, 60)))
+
+
+@app.post("/api/cameras/{cam_id}/snapshot")
+def take_snapshot(cam_id: str):
+    name = get_cam(cam_id).snapshot()
+    if not name:
+        raise HTTPException(503, "belum ada frame dari stream")
+    return {"name": name, "url": f"/detections/{name}"}
+
+
+@app.get("/api/yolo")
+def yolo_state():
+    return {"config": yolo.config, "device": yolo.device_name, "model": MODEL_NAME,
+            "class_names": sorted(yolo.names.values())}
+
+
+@app.put("/api/yolo")
+def yolo_update(cfg: YoloConfig):
+    unknown = [c for c in cfg.classes + ([cfg.save_class] if cfg.save_class else [])
+               if c not in yolo.names.values()]
+    if unknown:
+        raise HTTPException(400, f"kelas tidak dikenal: {unknown}")
+    yolo.config = cfg
+    return yolo_state()
+
+
+def parse_snapshot(p: Path):
+    """Nama: <kamera>__<YYYYmmdd_HHMMSS>_<label>.jpg. File lama tanpa awalan = kamera pertama."""
+    stem = p.stem
+    cam_id, sep, rest = stem.partition("__")
+    if not sep:
+        cam_id, rest = CAMERA_CONFIGS[0]["id"], stem
+    parts = rest.split("_")
+    return cam_id, (parts[2] if len(parts) > 2 else "person"), parts[0]
+
+
+@app.get("/api/snapshots")
+def snapshots(camera: str | None = None, limit: int = 24):
+    files = sorted(SNAPSHOT_DIR.glob("*.jpg"), key=lambda p: p.stat().st_mtime, reverse=True)
+    today = datetime.now().strftime("%Y%m%d")
+    items, total, today_n = [], 0, 0
+    for p in files:
+        cam_id, label, day = parse_snapshot(p)
+        if camera and cam_id != camera:
+            continue
+        total += 1
+        today_n += day == today
+        if len(items) < limit:
+            st = p.stat()
+            items.append({"name": p.name, "url": f"/detections/{p.name}", "size": st.st_size,
+                          "time": st.st_mtime * 1000, "label": label, "camera": cam_id})
+    return {"items": items, "total": total, "today": today_n}
+
+
+@app.delete("/api/snapshots/{name}")
+def delete_snapshot(name: str):
+    path = (SNAPSHOT_DIR / name).resolve()
+    if path.parent != SNAPSHOT_DIR.resolve() or path.suffix != ".jpg" or not path.exists():
+        raise HTTPException(404, "snapshot tidak ditemukan")
+    path.unlink()
+    return {"ok": True}
+
+
+app.mount("/detections", StaticFiles(directory=SNAPSHOT_DIR), name="detections")
+
+if DIST_DIR.exists():
+    app.mount("/assets", StaticFiles(directory=DIST_DIR / "assets"), name="assets")
+
+    @app.get("/{path:path}")
+    def spa(path: str):
+        target = (DIST_DIR / path).resolve()
+        if path and target.is_file() and DIST_DIR.resolve() in target.parents:
+            return FileResponse(target)
+        return FileResponse(DIST_DIR / "index.html")
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    print(f"Kamera: {', '.join(f'{c['id']} ({c['stream']})' for c in CAMERA_CONFIGS)}")
+    print(f"Dashboard: http://localhost:{PORT}")
+    if not DIST_DIR.exists():
+        print("dashboard/dist belum ada. Jalankan 'npm run build' di folder dashboard, "
+              "atau 'npm run dev' untuk mode pengembangan (http://localhost:5173).")
+    uvicorn.run(app, host="127.0.0.1", port=PORT, log_level="warning")

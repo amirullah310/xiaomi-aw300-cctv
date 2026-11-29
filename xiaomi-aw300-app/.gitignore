@@ -1,0 +1,12 @@
+.env
+.venv/
+go2rtc.yaml
+go2rtc.yaml.bak
+snapshot.jpg
+__pycache__/
+detections/
+*.pt
+cameras.json
+tokens.json
+dashboard/node_modules/
+dashboard/dist/
