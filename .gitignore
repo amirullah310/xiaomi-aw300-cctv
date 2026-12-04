@@ -31,3 +31,6 @@ Thumbs.db
 
 # paket distribusi node (dibuat lokal)
 *.zip
+
+# ONNX hasil konversi otomatis (dibuat saat runtime)
+web_models/

@@ -152,14 +152,34 @@ jumlah model **berbeda**, bukan jumlah penonton.
 > ditonton >60 dtk otomatis dihentikan supaya GPU bebas. Untuk kelas besar (10+ model berbeda),
 > pakai **mode node** di atas (tiap laptop GPU sendiri).
 
-Perbandingan singkat:
+## Mode browser: model sendiri, host ringan, tanpa install (`/w`)
 
-| | Mode lab (nonton) | Mode link `/m` | Mode node |
-|---|---|---|---|
-| Install di perangkat peserta | tidak | tidak | ya (Python+torch) |
-| Model sendiri per peserta | tidak (ikut dosen) | ya | ya |
-| YOLO berjalan di | laptop sumber | laptop sumber | laptop peserta |
-| Cocok untuk | banyak penonton | kelompok kecil (2–3 model) | kelas besar |
+Gabungan dari semuanya: peserta **cukup buka link** (HP pun bisa), **ambil stream saja** dari host,
+tapi **YOLO berjalan di perangkat peserta sendiri — di dalam browser** (lewat onnxruntime-web,
+WebAssembly). Host **tidak** ikut menghitung YOLO, jadi tetap ringan berapa pun jumlah peserta.
+
+1. Dosen jalankan laptop sumber seperti biasa.
+2. Peserta buka `http://IP-SUMBER:8765/w` → pilih kamera, **unggah/pilih model**, tekan **Mulai deteksi**.
+   - Pertama kali sebuah model dipilih, host mengonversinya ke **ONNX** sekali (beberapa detik),
+     lalu model diunduh ke browser peserta dan dijalankan di sana.
+   - Deep link: `http://IP-SUMBER:8765/w?cam=aw300&model=rokok.pt`.
+3. Host hanya mengirim frame **mentah** (`/api/raw/...`), tidak ada anotasi/YOLO dari host.
+
+> **Kecepatan (jujur).** Inferensi di browser pakai WASM, jadi **lebih lambat** dari YOLO biasa —
+> di laptop kira-kira beberapa fps, **di HP lebih lambat lagi**. Cocok untuk deteksi yang tak perlu
+> fps tinggi (rokok, kendaraan, dsb.). Aset onnxruntime-web disertakan di `webyolo/ort/` supaya
+> jalan **tanpa internet** di lab.
+
+Perbandingan:
+
+| | Mode lab (nonton) | Mode link `/m` | **Mode browser `/w`** | Mode node |
+|---|---|---|---|---|
+| Install di perangkat peserta | tidak | tidak | **tidak (cukup browser)** | ya (Python+torch) |
+| Model sendiri per peserta | tidak (ikut dosen) | ya | **ya** | ya |
+| YOLO berjalan di | laptop sumber | laptop sumber | **browser peserta** | laptop peserta |
+| Beban host | ringan | berat (per model) | **ringan** | ringan |
+| Kecepatan | cepat | cepat (GPU host) | **sedang–lambat (HP lemot)** | cepat |
+| Cocok untuk | banyak penonton | kelompok kecil | **banyak peserta, fps rendah** | kelas besar, fps tinggi |
 
 ## Keamanan
 

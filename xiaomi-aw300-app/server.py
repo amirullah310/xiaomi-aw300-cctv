@@ -50,8 +50,11 @@ SNAPSHOT_DIR = BASE_DIR / "detections"
 DIST_DIR = BASE_DIR / "dashboard" / "dist"
 CAMERAS_FILE = BASE_DIR / "cameras.json"
 MODELS_DIR = BASE_DIR / "models"           # model YOLO yang diunggah peserta (.pt)
+WEB_MODELS_DIR = BASE_DIR / "web_models"   # hasil konversi .pt -> .onnx utk inferensi di browser (/w)
+WEBYOLO_DIR = BASE_DIR / "webyolo"         # halaman /w + onnxruntime-web (dilayani statis)
 SNAPSHOT_DIR.mkdir(exist_ok=True)
 MODELS_DIR.mkdir(exist_ok=True)
+WEB_MODELS_DIR.mkdir(exist_ok=True)
 
 GO2RTC_API = os.environ.get("GO2RTC_API", "http://127.0.0.1:1984")
 GO2RTC_RTSP = os.environ.get("GO2RTC_RTSP", "rtsp://127.0.0.1:8554")
@@ -329,6 +332,10 @@ class CameraWorker:
         self.jpeg_id = 0
         self.viewers = 0          # koneksi MJPEG yang terbuka
         self.last_view = 0.0      # terakhir frame.jpg diminta
+        self.raw_jpeg = None      # frame MENTAH (tanpa anotasi) untuk inferensi di browser (/w)
+        self.raw_jid = 0
+        self.raw_viewers = 0
+        self.raw_last_view = 0.0
         self.fps = 0.0
         self.counts = {}
         self.history = deque(maxlen=3600)  # (timestamp, Counter) maks 1 sampel/detik, 60 menit
@@ -373,11 +380,18 @@ class CameraWorker:
             if self.viewers > 0 or time.time() - self.last_view < 5:
                 ok, buf = cv2.imencode(".jpg", out, [cv2.IMWRITE_JPEG_QUALITY, 80])
                 jpeg = buf.tobytes() if ok else None
+            raw = None   # frame mentah untuk /w (inferensi di browser): tanpa anotasi host
+            if self.raw_viewers > 0 or time.time() - self.raw_last_view < 5:
+                ok, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 75])
+                raw = buf.tobytes() if ok else None
             with self.lock:
                 self.counts = dict(counts)
                 if jpeg is not None:
                     self.jpeg = jpeg
                     self.jpeg_id += 1
+                if raw is not None:
+                    self.raw_jpeg = raw
+                    self.raw_jid += 1
             now = time.time()
             if record and now - last_hist >= 1:
                 last_hist = now
@@ -398,6 +412,10 @@ class CameraWorker:
     def latest_jpeg(self):
         with self.lock:
             return self.jpeg, self.jpeg_id
+
+    def latest_raw(self):
+        with self.lock:
+            return self.raw_jpeg, self.raw_jid
 
     def snapshot(self):
         frame = self.reader.get()
@@ -712,6 +730,98 @@ def guest_page():
     return FileResponse(BASE_DIR / "guest.html")
 
 
+# ---- Inferensi di BROWSER (/w): host cuma kirim frame MENTAH; YOLO jalan di perangkat user ----
+# User buka link, ambil stream saja, model (ONNX) diunduh & dijalankan browsernya sendiri.
+# Host tetap seperti biasa dan TIDAK ikut menghitung YOLO untuk user ini.
+
+@app.get("/api/raw/{cam_id}/frame.jpg")
+def raw_frame(cam_id: str):
+    cam = get_cam(cam_id)
+    cam.raw_last_view = time.time()
+    jpeg, _ = cam.latest_raw()
+    if jpeg is None or not cam.reader.online:
+        raise HTTPException(503, "belum ada frame")
+    return Response(jpeg, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/raw/{cam_id}/stream.mjpeg")
+async def raw_mjpeg(cam_id: str):
+    cam = get_cam(cam_id)
+
+    async def gen():
+        cam.raw_viewers += 1
+        try:
+            last = 0
+            while True:
+                jpeg, jid = cam.latest_raw()
+                if jpeg is None or jid == last:
+                    await asyncio.sleep(0.02)
+                    continue
+                last = jid
+                yield (b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: "
+                       + str(len(jpeg)).encode() + b"\r\n\r\n" + jpeg + b"\r\n")
+        finally:
+            cam.raw_viewers -= 1
+
+    return StreamingResponse(gen(), media_type="multipart/x-mixed-replace; boundary=frame",
+                             headers={"Cache-Control": "no-store"})
+
+
+web_export_lock = threading.Lock()
+
+
+def ensure_onnx(name: str):
+    """Pastikan ada versi .onnx (+ sidecar .json berisi nama kelas). Export sekali, lalu di-cache."""
+    if not valid_model_name(name):
+        raise HTTPException(404, f"model tidak ada: {name}")
+    stem = name[:-3] if name.endswith(".pt") else name
+    onnx_path = WEB_MODELS_DIR / f"{stem}.onnx"
+    meta_path = WEB_MODELS_DIR / f"{stem}.json"
+    if onnx_path.exists() and meta_path.exists():
+        return onnx_path, meta_path
+    with web_export_lock:
+        if not (onnx_path.exists() and meta_path.exists()):
+            m = YOLO(SharedYolo._resolve(name))
+            out = Path(m.export(format="onnx", imgsz=640, opset=12, simplify=True, dynamic=False))
+            out.replace(onnx_path)
+            meta_path.write_text(json.dumps({
+                "names": {int(k): v for k, v in m.names.items()},
+                "imgsz": 640, "model": name,
+            }), encoding="utf-8")
+    return onnx_path, meta_path
+
+
+@app.get("/api/web-models")
+def web_models():
+    """Model yang bisa dipakai di browser. 'ready' = sudah dikonversi ke ONNX."""
+    out = []
+    for m in yolo.list_models():
+        stem = m["name"][:-3] if m["name"].endswith(".pt") else m["name"]
+        out.append({"name": m["name"], "builtin": m["builtin"],
+                    "ready": (WEB_MODELS_DIR / f"{stem}.onnx").exists()})
+    return {"models": out, "cameras": list_cameras()}
+
+
+@app.get("/api/web-models/{name}/meta.json")
+def web_model_meta(name: str):
+    _, meta = ensure_onnx(name)
+    return json.loads(meta.read_text(encoding="utf-8"))
+
+
+@app.get("/api/web-models/{name}/model.onnx")
+def web_model_onnx(name: str):
+    onnx_path, _ = ensure_onnx(name)
+    return FileResponse(onnx_path, media_type="application/octet-stream",
+                        headers={"Cache-Control": "no-store"})
+
+
+@app.get("/w")
+def web_inference_page():
+    if ROLE != "source":
+        raise HTTPException(404, "halaman ini hanya di laptop sumber")
+    return FileResponse(WEBYOLO_DIR / "index.html")
+
+
 # --------- registry peserta (mode sumber): daftar perangkat node yang bisa dipantau dosen ---------
 
 NODES: dict[str, dict] = {}
@@ -953,6 +1063,9 @@ def delete_snapshot(name: str):
 
 app.mount("/detections", StaticFiles(directory=SNAPSHOT_DIR), name="detections")
 
+if WEBYOLO_DIR.exists():
+    app.mount("/webyolo", StaticFiles(directory=WEBYOLO_DIR), name="webyolo")
+
 if DIST_DIR.exists():
     app.mount("/assets", StaticFiles(directory=DIST_DIR / "assets"), name="assets")
 
@@ -976,6 +1089,8 @@ if __name__ == "__main__":
     if ROLE == "source":
         print(f"Link model peserta (buka di browser, tanpa install): http://localhost:{PORT}/m "
               f"(maks {MAX_VIEW_MODELS} model berbeda bersamaan)")
+        print(f"Link inferensi-di-browser (host ringan, YOLO di perangkat user): "
+              f"http://localhost:{PORT}/w")
     if HOST == "0.0.0.0":
         for url in lan_urls():
             print(f"  di Wi-Fi yang sama: {url}" + ("  |  model peserta: " + url + "/m"

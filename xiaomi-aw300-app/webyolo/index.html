@@ -1,0 +1,218 @@
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Deteksi di Perangkat · CCTV PNL</title>
+<link rel="icon" href="/favicon.png" />
+<style>
+  :root { --bg:#0b0f14; --panel:#121820; --line:#1f2a37; --line2:#2b3a4d; --ink:#e8eef5;
+          --muted:#8aa0b4; --accent:#3b82f6; --good:#22c55e; --warn:#f59e0b; --bad:#ef4444; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--ink);
+         font:14px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif; }
+  header { display:flex; align-items:center; gap:12px; padding:12px 16px; border-bottom:1px solid var(--line);
+           background:#0d131aee; position:sticky; top:0; z-index:5; backdrop-filter:blur(8px); flex-wrap:wrap; }
+  header img { height:34px; }
+  .title b { font-size:14px; } .title span { display:block; color:var(--muted); font-size:12px; }
+  .badge { margin-left:auto; font-size:12px; color:var(--muted); }
+  .badge b { color:var(--good); }
+  main { max-width:1100px; margin:0 auto; padding:16px; }
+  .controls { display:flex; gap:10px; flex-wrap:wrap; align-items:flex-end; margin-bottom:14px; }
+  .field { display:flex; flex-direction:column; gap:4px; }
+  .field label { font-size:11px; color:var(--muted); text-transform:uppercase; letter-spacing:.04em; }
+  select,button,.filebtn { background:var(--panel); color:var(--ink); border:1px solid var(--line2);
+    border-radius:10px; padding:9px 12px; font-size:14px; cursor:pointer; }
+  button.primary { background:var(--accent); border-color:var(--accent); color:#fff; font-weight:600; }
+  button:disabled { opacity:.5; cursor:not-allowed; }
+  .filebtn input { display:none; }
+  .stage { position:relative; border:1px solid var(--line); border-radius:14px; overflow:hidden; background:#000;
+           aspect-ratio:16/9; display:flex; align-items:center; justify-content:center; }
+  .stage img, .stage canvas { position:absolute; inset:0; width:100%; height:100%; object-fit:contain; }
+  .stage .placeholder { color:var(--muted); text-align:center; padding:24px; z-index:2; }
+  .hud { position:absolute; right:10px; top:10px; background:#0d131acc; border:1px solid var(--line2);
+         border-radius:8px; padding:3px 8px; font-size:12px; color:var(--muted); z-index:3; }
+  .overlay { position:absolute; left:10px; bottom:10px; display:flex; gap:6px; flex-wrap:wrap; z-index:3;
+             max-width:calc(100% - 20px); }
+  .chip { background:#0d131acc; border:1px solid var(--line2); border-radius:999px; padding:3px 10px; font-size:12px; }
+  .chip b { color:var(--good); }
+  .msg { margin-top:10px; font-size:13px; min-height:18px; } .msg.err { color:var(--warn); }
+  .note { margin-top:18px; color:var(--muted); font-size:12px; border-top:1px solid var(--line); padding-top:12px; }
+</style>
+</head>
+<body>
+<header>
+  <img src="/logos/pnl.png" alt="PNL" onerror="this.style.display='none'" />
+  <img src="/logos/komit.png" alt="Komit" onerror="this.style.display='none'" />
+  <div class="title"><b>Deteksi di Perangkat Ini</b><span>Politeknik Negeri Lhokseumawe · Komit</span></div>
+  <div class="badge" id="badge">memuat…</div>
+</header>
+<main>
+  <div class="controls">
+    <div class="field"><label for="cam">Kamera</label><select id="cam"></select></div>
+    <div class="field"><label for="model">Model (jalan di perangkat ini)</label><select id="model"></select></div>
+    <button class="primary" id="go" disabled>Mulai deteksi</button>
+    <button id="stop" disabled>Berhenti</button>
+    <label class="filebtn" title="Unggah model .pt Anda; dikonversi otomatis">Unggah model (.pt)
+      <input type="file" id="file" accept=".pt" /></label>
+  </div>
+
+  <div class="stage">
+    <div class="placeholder" id="placeholder">Pilih kamera + model, lalu <b>Mulai deteksi</b>.<br>
+      Model berjalan di perangkat ini — bukan di laptop host.</div>
+    <img id="raw" alt="" crossorigin="anonymous" style="display:none" />
+    <canvas id="ov"></canvas>
+    <div class="hud" id="hud" style="display:none"></div>
+    <div class="overlay" id="chips"></div>
+  </div>
+  <div class="msg" id="msg"></div>
+
+  <div class="note">
+    Host hanya mengirim video. Model YOLO diunduh ke perangkat ini lalu dijalankan di sini
+    (CPU/GPU browser Anda), jadi host tetap ringan dan peserta lain tak terpengaruh.
+    Pertama kali memilih sebuah model, host mengonversinya ke ONNX sebentar.
+  </div>
+</main>
+
+<script src="/webyolo/ort/ort.min.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const qs = new URLSearchParams(location.search);
+ort.env.wasm.wasmPaths = '/webyolo/ort/';
+ort.env.wasm.numThreads = 1;   // 1 thread: tak perlu COOP/COEP, jalan di semua browser/HP
+
+let session = null, curModel = null, running = false, names = {}, imgsz = 640, nc = 0, na = 0;
+const pre = document.createElement('canvas'); pre.width = pre.height = 640; const pctx = pre.getContext('2d', { willReadFrequently: true });
+let fpsEMA = 0, lastT = 0;
+
+async function jget(u){ const r=await fetch(u); if(!r.ok){let d=r.statusText;try{d=(await r.json()).detail||d;}catch{}throw new Error(d);} return r.json(); }
+const label = n => n.replace(/\.pt$/i,'');
+
+async function loadOptions(preModel){
+  const d = await jget('/api/web-models');
+  const camSel=$('cam'); camSel.innerHTML='';
+  for(const c of d.cameras){ const o=document.createElement('option'); o.value=c.id; o.textContent=c.name; camSel.appendChild(o); }
+  if(qs.get('cam')) camSel.value=qs.get('cam');
+  const mSel=$('model'); const keep=preModel||mSel.value; mSel.innerHTML='';
+  for(const m of d.models){ const o=document.createElement('option'); o.value=m.name;
+    o.textContent=label(m.name)+(m.builtin?' (bawaan)':'')+(m.ready?'':' · perlu konversi'); mSel.appendChild(o); }
+  if(keep && d.models.some(m=>m.name===keep)) mSel.value=keep; else if(qs.get('model')) mSel.value=qs.get('model');
+}
+
+async function buildSession(model){
+  $('msg').textContent=`Menyiapkan model "${label(model)}" (konversi + unduh)…`; $('msg').className='msg';
+  const meta = await jget(`/api/web-models/${encodeURIComponent(model)}/meta.json`);
+  names = meta.names || {}; imgsz = meta.imgsz || 640; pre.width=pre.height=imgsz;
+  session = await ort.InferenceSession.create(`/api/web-models/${encodeURIComponent(model)}/model.onnx`,
+            { executionProviders:['wasm'] });
+  curModel = model; $('msg').textContent='';
+}
+
+function letterboxTo(img){
+  const w=img.naturalWidth||img.width, h=img.naturalHeight||img.height;
+  const r=Math.min(imgsz/w, imgsz/h), nw=Math.round(w*r), nh=Math.round(h*r);
+  const px=(imgsz-nw)>>1, py=(imgsz-nh)>>1;
+  pctx.fillStyle='rgb(114,114,114)'; pctx.fillRect(0,0,imgsz,imgsz);
+  pctx.drawImage(img, px, py, nw, nh);
+  return { r, px, py, w, h };
+}
+function toTensor(){
+  const d=pctx.getImageData(0,0,imgsz,imgsz).data, n=imgsz*imgsz, f=new Float32Array(3*n);
+  for(let i=0;i<n;i++){ f[i]=d[i*4]/255; f[n+i]=d[i*4+1]/255; f[2*n+i]=d[i*4+2]/255; }
+  return new ort.Tensor('float32', f, [1,3,imgsz,imgsz]);
+}
+function iou(a,b){ const x1=Math.max(a[0],b[0]),y1=Math.max(a[1],b[1]),
+  x2=Math.min(a[0]+a[2],b[0]+b[2]),y2=Math.min(a[1]+a[3],b[1]+b[3]);
+  const iw=Math.max(0,x2-x1),ih=Math.max(0,y2-y1),inter=iw*ih;
+  return inter/(a[2]*a[3]+b[2]*b[3]-inter+1e-6); }
+function nms(boxes,scores,cls,ct,it){
+  const order=scores.map((s,i)=>i).filter(i=>scores[i]>=ct).sort((p,q)=>scores[q]-scores[p]);
+  const keep=[]; const dead=new Array(order.length).fill(false);
+  for(let a=0;a<order.length;a++){ if(dead[a])continue; const i=order[a]; keep.push(i);
+    for(let b=a+1;b<order.length;b++){ if(dead[b])continue; const j=order[b];
+      if(cls[i]===cls[j] && iou(boxes[i],boxes[j])>it) dead[b]=true; } }
+  return keep;
+}
+
+function parse(out, lb){
+  const dims=out.dims, data=out.data; nc=dims[1]-4; na=dims[2];
+  const boxes=[],scores=[],cls=[]; const CT=0.25;
+  for(let a=0;a<na;a++){
+    let best=0,bi=0; for(let c=0;c<nc;c++){ const v=data[(4+c)*na+a]; if(v>best){best=v;bi=c;} }
+    if(best<CT) continue;
+    const cx=data[a],cy=data[na+a],w=data[2*na+a],h=data[3*na+a];
+    boxes.push([ (cx-w/2-lb.px)/lb.r, (cy-h/2-lb.py)/lb.r, w/lb.r, h/lb.r ]);
+    scores.push(best); cls.push(bi);
+  }
+  const keep=nms(boxes,scores,cls,CT,0.45);
+  return keep.map(i=>({box:boxes[i],score:scores[i],cls:cls[i]}));
+}
+
+const COLORS=['#3b82f6','#22c55e','#f59e0b','#ef4444','#a855f7','#06b6d4','#ec4899','#84cc16'];
+function draw(dets, lb){
+  const ov=$('ov'); ov.width=lb.w; ov.height=lb.h; const g=ov.getContext('2d');
+  g.clearRect(0,0,lb.w,lb.h); g.lineWidth=Math.max(2,lb.w/320); g.font=`${Math.max(12,lb.w/40)}px system-ui`;
+  const tally={};
+  for(const d of dets){ const nm=names[d.cls]??('kelas '+d.cls); tally[nm]=(tally[nm]||0)+1;
+    const col=COLORS[d.cls%COLORS.length]; const [x,y,w,h]=d.box;
+    g.strokeStyle=col; g.strokeRect(x,y,w,h);
+    const t=`${nm} ${(d.score*100|0)}%`; const tw=g.measureText(t).width+8;
+    g.fillStyle=col; g.fillRect(x, y-18, tw, 18); g.fillStyle='#000'; g.fillText(t, x+4, y-4);
+  }
+  const chips=$('chips'); chips.innerHTML='';
+  const ent=Object.entries(tally);
+  if(!ent.length){ const c=document.createElement('div');c.className='chip';c.textContent='tidak ada deteksi';chips.appendChild(c); }
+  for(const [k,n] of ent){ const c=document.createElement('div');c.className='chip';c.innerHTML=`${k} <b>${n}</b>`;chips.appendChild(c); }
+}
+
+async function tick(){
+  if(!running || !session) return;
+  const img=$('raw');
+  if(img.naturalWidth){
+    try{
+      const lb=letterboxTo(img);
+      const out=(await session.run({ [session.inputNames[0]]: toTensor() }))[session.outputNames[0]];
+      draw(parse(out, lb), lb);
+      const now=performance.now(); if(lastT){ const f=1000/(now-lastT); fpsEMA=fpsEMA?0.8*fpsEMA+0.2*f:f; } lastT=now;
+      $('hud').textContent=`${fpsEMA.toFixed(1)} fps · ${curModel?label(curModel):''}`;
+    }catch(e){ $('msg').textContent='Inferensi gagal: '+e.message; $('msg').className='msg err'; running=false; return stopUI(); }
+  }
+  setTimeout(()=>requestAnimationFrame(tick), 0);
+}
+
+function stopUI(){ running=false; $('go').disabled=false; $('stop').disabled=true; }
+
+async function start(){
+  const cam=$('cam').value, model=$('model').value; if(!cam||!model) return;
+  $('go').disabled=true;
+  try{ if(model!==curModel){ session=null; await buildSession(model); } }
+  catch(e){ $('msg').textContent='Gagal menyiapkan model: '+e.message; $('msg').className='msg err'; $('go').disabled=false; return; }
+  $('placeholder').style.display='none';
+  const img=$('raw'); img.style.display='block'; img.src=`/api/raw/${encodeURIComponent(cam)}/stream.mjpeg?t=`+Date.now();
+  $('hud').style.display='block';
+  running=true; $('stop').disabled=false; lastT=0; fpsEMA=0;
+  history.replaceState(null,'',`/w?cam=${encodeURIComponent(cam)}&model=${encodeURIComponent(model)}`);
+  requestAnimationFrame(tick);
+}
+
+$('go').onclick=start;
+$('stop').onclick=()=>{ $('raw').src=''; $('raw').style.display='none'; $('ov').getContext('2d').clearRect(0,0,9999,9999);
+  $('chips').innerHTML=''; $('hud').style.display='none'; $('placeholder').style.display='block'; stopUI(); };
+$('file').onchange=async e=>{ const f=e.target.files[0]; if(!f)return;
+  if(!/\.pt$/i.test(f.name)){ $('msg').textContent='File harus .pt'; $('msg').className='msg err'; return; }
+  $('msg').textContent=`Mengunggah ${f.name}…`; $('msg').className='msg';
+  try{ const body=new FormData(); body.append('file',f);
+    const r=await fetch('/api/yolo/models',{method:'POST',body}); if(!r.ok){let d=r.statusText;try{d=(await r.json()).detail||d;}catch{}throw new Error(d);}
+    const res=await r.json(); await loadOptions(res.name); $('msg').textContent=`Model "${label(res.name)}" siap. Tekan Mulai.`;
+  }catch(err){ $('msg').textContent='Gagal unggah: '+err.message; $('msg').className='msg err'; }
+  e.target.value=''; };
+
+(async()=>{
+  try{ $('badge').innerHTML='backend: <b>'+(navigator.gpu?'WASM (WebGPU tersedia)':'WASM')+'</b>';
+    await loadOptions(); $('go').disabled=false;
+    if(qs.get('cam')&&qs.get('model')) start();
+  }catch(e){ $('msg').textContent='Gagal memuat: '+e.message; $('msg').className='msg err'; }
+})();
+</script>
+</body>
+</html>
