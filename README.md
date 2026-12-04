@@ -134,6 +134,33 @@ tampilan dosen (sumber) tetap seperti biasa. Node **tidak** butuh akun Xiaomi ma
 > Beberapa node bisa jalan di satu Wi-Fi sekaligus; masing-masing pilih port lokal berbeda lewat
 > `DASHBOARD_PORT` kalau di satu laptop dijalankan lebih dari satu.
 
+## Mode link: model sendiri tanpa install (`/m`)
+
+Kalau peserta **tidak mau install apa pun** (cukup buka link, bahkan dari HP) tapi tetap ingin
+**model sendiri**, pakai halaman `/m`. Modelnya berjalan di GPU **laptop sumber**, bukan di
+perangkat peserta. Peserta yang memilih model sama berbagi satu proses, jadi beban GPU tergantung
+jumlah model **berbeda**, bukan jumlah penonton.
+
+1. Dosen jalankan laptop sumber seperti biasa.
+2. Peserta buka `http://IP-SUMBER:8765/m` → pilih kamera, **unggah/pilih model**, tekan **Tampilkan**.
+   Stream yang muncul sudah diolah dengan model peserta itu; peserta lain & dosen tak terpengaruh.
+3. Bisa dibagikan sebagai tautan langsung: `http://IP-SUMBER:8765/m?cam=aw300&model=rokok.pt`.
+
+> **Batas kapasitas (penting).** Semua model menumpuk di satu GPU laptop sumber, jadi jumlah model
+> **berbeda** yang berjalan bersamaan dibatasi `MAX_VIEW_MODELS` (default `3`; GTX 1650 realistis
+> 2–3). Model ke-N+1 ditolak dengan pesan jelas, bukan membuat laptop ngelag. Runner yang tak
+> ditonton >60 dtk otomatis dihentikan supaya GPU bebas. Untuk kelas besar (10+ model berbeda),
+> pakai **mode node** di atas (tiap laptop GPU sendiri).
+
+Perbandingan singkat:
+
+| | Mode lab (nonton) | Mode link `/m` | Mode node |
+|---|---|---|---|
+| Install di perangkat peserta | tidak | tidak | ya (Python+torch) |
+| Model sendiri per peserta | tidak (ikut dosen) | ya | ya |
+| YOLO berjalan di | laptop sumber | laptop sumber | laptop peserta |
+| Cocok untuk | banyak penonton | kelompok kecil (2–3 model) | kelas besar |
+
 ## Keamanan
 
 File berikut berisi kredensial dan **tidak di-commit** (sudah ada di `.gitignore`): `.env`, `cameras.json`, `tokens.json`, `go2rtc.yaml`. Jangan bagikan token MIoT atau string `V1:...` milik go2rtc.

@@ -1,0 +1,198 @@
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Monitor Model · CCTV PNL</title>
+<link rel="icon" href="/favicon.png" />
+<style>
+  :root {
+    --bg: #0b0f14; --panel: #121820; --line: #1f2a37; --line2: #2b3a4d;
+    --ink: #e8eef5; --muted: #8aa0b4; --accent: #3b82f6; --accent-soft: #15233b;
+    --good: #22c55e; --warn: #f59e0b; --bad: #ef4444;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink);
+         font: 14px/1.5 system-ui, -apple-system, Segoe UI, Roboto, sans-serif; }
+  header { display: flex; align-items: center; gap: 12px; padding: 12px 16px;
+           border-bottom: 1px solid var(--line); background: #0d131aee;
+           position: sticky; top: 0; z-index: 5; backdrop-filter: blur(8px); flex-wrap: wrap; }
+  header img { height: 34px; }
+  .title { line-height: 1.15; }
+  .title b { font-size: 14px; } .title span { display: block; color: var(--muted); font-size: 12px; }
+  .cap { margin-left: auto; font-size: 12px; color: var(--muted); }
+  .cap b { color: var(--ink); }
+  main { max-width: 1100px; margin: 0 auto; padding: 16px; }
+  .controls { display: flex; gap: 10px; flex-wrap: wrap; align-items: flex-end; margin-bottom: 14px; }
+  .field { display: flex; flex-direction: column; gap: 4px; }
+  .field label { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
+  select, button, .filebtn {
+    background: var(--panel); color: var(--ink); border: 1px solid var(--line2);
+    border-radius: 10px; padding: 9px 12px; font-size: 14px; cursor: pointer; }
+  select:focus, button:focus { outline: 2px solid var(--accent); }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+  button:disabled { opacity: .5; cursor: not-allowed; }
+  .filebtn input { display: none; }
+  .stage { position: relative; border: 1px solid var(--line); border-radius: 14px; overflow: hidden;
+           background: #000; aspect-ratio: 16/9; display: flex; align-items: center; justify-content: center; }
+  .stage img { width: 100%; height: 100%; object-fit: contain; display: block; }
+  .stage .placeholder { color: var(--muted); text-align: center; padding: 24px; }
+  .overlay { position: absolute; left: 10px; bottom: 10px; display: flex; gap: 6px; flex-wrap: wrap;
+             max-width: calc(100% - 20px); }
+  .chip { background: #0d131acc; border: 1px solid var(--line2); border-radius: 999px;
+          padding: 3px 10px; font-size: 12px; }
+  .chip b { color: var(--good); }
+  .fps { position: absolute; right: 10px; top: 10px; background: #0d131acc; border: 1px solid var(--line2);
+         border-radius: 8px; padding: 3px 8px; font-size: 12px; color: var(--muted); }
+  .msg { margin-top: 10px; font-size: 13px; min-height: 18px; }
+  .msg.err { color: var(--warn); }
+  .note { margin-top: 18px; color: var(--muted); font-size: 12px; border-top: 1px solid var(--line);
+          padding-top: 12px; }
+  .running { color: var(--good); }
+</style>
+</head>
+<body>
+<header>
+  <img src="/logos/pnl.png" alt="PNL" onerror="this.style.display='none'" />
+  <img src="/logos/komit.png" alt="Komit" onerror="this.style.display='none'" />
+  <div class="title"><b>Monitor Model Saya</b><span>Politeknik Negeri Lhokseumawe · Komit</span></div>
+  <div class="cap" id="cap"></div>
+</header>
+<main>
+  <div class="controls">
+    <div class="field">
+      <label for="cam">Kamera</label>
+      <select id="cam"></select>
+    </div>
+    <div class="field">
+      <label for="model">Model YOLO</label>
+      <select id="model"></select>
+    </div>
+    <button class="primary" id="go">Tampilkan</button>
+    <label class="filebtn" title="Unggah model .pt hasil training Anda">
+      Unggah model (.pt)
+      <input type="file" id="file" accept=".pt" />
+    </label>
+  </div>
+
+  <div class="stage">
+    <div class="placeholder" id="placeholder">Pilih kamera + model, lalu tekan <b>Tampilkan</b>.</div>
+    <img id="stream" alt="" style="display:none" />
+    <div class="fps" id="fps" style="display:none"></div>
+    <div class="overlay" id="overlay"></div>
+  </div>
+  <div class="msg" id="msg"></div>
+
+  <div class="note">
+    Model Anda berjalan di laptop sumber (bukan di perangkat ini), jadi tidak perlu install apa pun.
+    Model yang Anda pilih tidak mengubah tampilan peserta lain maupun dosen.
+    <br>Catatan keamanan: file <b>.pt</b> menjalankan kode saat dimuat — hanya unggah model milik
+    sendiri / yang dipercaya.
+  </div>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const qs = new URLSearchParams(location.search);
+let MAX = 3, active = [], countTimer = null;
+
+async function jget(url) {
+  const r = await fetch(url);
+  if (!r.ok) { let d = r.statusText; try { d = (await r.json()).detail || d; } catch {} throw new Error(d); }
+  return r.json();
+}
+function modelLabel(name) { return name.replace(/\.pt$/i, ''); }
+
+async function loadOptions(preModel) {
+  const data = await jget('/api/view/models');
+  MAX = data.max; active = data.active || [];
+  // kamera
+  const camSel = $('cam');
+  camSel.innerHTML = '';
+  for (const c of data.cameras) {
+    const o = document.createElement('option'); o.value = c.id; o.textContent = c.name; camSel.appendChild(o);
+  }
+  if (qs.get('cam')) camSel.value = qs.get('cam');
+  // model
+  const mSel = $('model');
+  const keep = preModel || mSel.value;
+  mSel.innerHTML = '';
+  for (const m of data.models) {
+    const o = document.createElement('option');
+    o.value = m.name;
+    const run = active.includes(m.name);
+    o.textContent = modelLabel(m.name) + (m.builtin ? ' (bawaan)' : '') + (run ? ' · berjalan' : '');
+    mSel.appendChild(o);
+  }
+  if (keep && data.models.some(m => m.name === keep)) mSel.value = keep;
+  else if (qs.get('model')) mSel.value = qs.get('model');
+  updateCap();
+}
+
+function updateCap() {
+  const chosen = $('model').value;
+  const willStart = chosen && !active.includes(chosen);
+  const full = active.length >= MAX && willStart;
+  $('cap').innerHTML = `Model berjalan: <b>${active.length}/${MAX}</b>`
+    + (full ? ' · <span style="color:var(--warn)">kapasitas penuh</span>' : '');
+  $('go').disabled = full;
+  $('msg').textContent = full
+    ? `Sudah ${MAX} model berbeda berjalan. Pilih model yang sudah "berjalan", atau tunggu sebentar.`
+    : '';
+  $('msg').className = 'msg' + (full ? ' err' : '');
+}
+
+function show() {
+  const cam = $('cam').value, model = $('model').value;
+  if (!cam || !model) return;
+  const base = `/api/view/${encodeURIComponent(model)}/cameras/${encodeURIComponent(cam)}`;
+  $('placeholder').style.display = 'none';
+  const img = $('stream');
+  img.style.display = 'block';
+  img.src = base + '/stream.mjpeg?t=' + Date.now();
+  $('fps').style.display = 'block';
+  $('msg').textContent = ''; $('msg').className = 'msg';
+  history.replaceState(null, '', `/m?cam=${encodeURIComponent(cam)}&model=${encodeURIComponent(model)}`);
+  if (countTimer) clearInterval(countTimer);
+  const poll = async () => {
+    try {
+      const d = await jget(base + '/counts');
+      $('fps').textContent = (d.fps || 0) + ' fps';
+      const ov = $('overlay'); ov.innerHTML = '';
+      const entries = Object.entries(d.counts || {}).filter(([, n]) => n > 0);
+      if (!entries.length) { const c = document.createElement('div'); c.className = 'chip'; c.textContent = 'tidak ada deteksi'; ov.appendChild(c); }
+      for (const [k, n] of entries) {
+        const c = document.createElement('div'); c.className = 'chip'; c.innerHTML = `${k} <b>${n}</b>`; ov.appendChild(c);
+      }
+    } catch (e) { $('msg').textContent = e.message; $('msg').className = 'msg err'; }
+  };
+  poll(); countTimer = setInterval(poll, 1500);
+  loadOptions(model).catch(() => {}); // refresh daftar "berjalan"
+}
+
+$('go').onclick = show;
+$('model').onchange = updateCap;
+$('stream').onerror = () => { $('msg').textContent = 'Stream terputus, memuat ulang…'; $('msg').className = 'msg err';
+  setTimeout(() => { if ($('stream').style.display !== 'none') $('stream').src = $('stream').src.split('?')[0] + '?t=' + Date.now(); }, 2000); };
+
+$('file').onchange = async (e) => {
+  const f = e.target.files[0]; if (!f) return;
+  if (!/\.pt$/i.test(f.name)) { $('msg').textContent = 'File harus .pt'; $('msg').className = 'msg err'; return; }
+  $('msg').textContent = `Mengunggah ${f.name}…`; $('msg').className = 'msg';
+  try {
+    const body = new FormData(); body.append('file', f);
+    const r = await fetch('/api/yolo/models', { method: 'POST', body });
+    if (!r.ok) { let d = r.statusText; try { d = (await r.json()).detail || d; } catch {} throw new Error(d); }
+    const res = await r.json();
+    await loadOptions(res.name);
+    $('msg').textContent = `Model "${modelLabel(res.name)}" siap. Tekan Tampilkan.`;
+  } catch (err) { $('msg').textContent = 'Gagal unggah: ' + err.message; $('msg').className = 'msg err'; }
+  e.target.value = '';
+};
+
+loadOptions().then(() => { if (qs.get('cam') && qs.get('model')) show(); })
+  .catch(e => { $('msg').textContent = 'Gagal memuat: ' + e.message; $('msg').className = 'msg err'; });
+setInterval(() => loadOptions().catch(() => {}), 10000); // segarkan kapasitas berkala
+</script>
+</body>
+</html>

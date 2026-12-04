@@ -75,6 +75,10 @@ HOST = os.environ.get("DASHBOARD_HOST", "0.0.0.0")
 MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\.pt$")   # nama file model yang aman
 MAX_MODEL_MB = int(os.environ.get("MAX_MODEL_MB", "300"))
 ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+# Tampilan model peserta lewat link (/m): tiap model berjalan sendiri di GPU laptop ini.
+# Dibatasi supaya GPU tidak kewalahan (GTX 1650 realistis 2-3 model berbeda bersamaan).
+MAX_VIEW_MODELS = int(os.environ.get("MAX_VIEW_MODELS", "3"))
+VIEW_IDLE_SEC = 60   # runner model dibuang (GPU dibebaskan) kalau tak ada penonton selama ini
 
 
 def lan_urls():
@@ -446,6 +450,123 @@ yolo = SharedYolo()
 cameras: dict[str, CameraWorker] = {c["id"]: CameraWorker(c, yolo) for c in CAMERA_CONFIGS}
 
 
+# ---------------- tampilan model peserta lewat link (/m): model independen di GPU laptop ini ----
+# Tiap ModelRunner mengambil frame MENTAH dari CameraWorker yang sama (decode go2rtc tetap sekali),
+# lalu inferensi model sendiri -> JPEG sendiri per kamera. Peserta yang memilih model yang sama
+# berbagi satu runner, jadi beban GPU tergantung jumlah model BERBEDA, bukan jumlah penonton.
+
+class ModelRunner:
+    def __init__(self, name):
+        self.name = name
+        self.model = YOLO(SharedYolo._resolve(name))
+        self.names = self.model.names
+        self.use_gpu = torch.cuda.is_available()
+        self.device = 0 if self.use_gpu else "cpu"
+        self.infer_lock = threading.Lock()
+        self.lock = threading.Lock()
+        self.cams = {cid: {"jpeg": None, "jid": 0, "viewers": 0, "last_view": 0.0,
+                           "fps": 0.0, "counts": {}} for cid in cameras}
+        self.last_active = time.time()
+        self.alive = True
+        threading.Thread(target=self._loop, daemon=True).start()
+
+    def touch(self, cam_id):
+        self.cams[cam_id]["last_view"] = self.last_active = time.time()
+
+    def _watching(self, st):
+        return st["viewers"] > 0 or time.time() - st["last_view"] < 5
+
+    def _loop(self):
+        last_ids = {cid: 0 for cid in self.cams}
+        while self.alive:
+            busy = False
+            for cid, cam in cameras.items():
+                st = self.cams[cid]
+                if not self._watching(st):
+                    continue
+                frame, fid = cam.reader.get_with_id()
+                if frame is None or fid == last_ids[cid]:
+                    continue
+                last_ids[cid] = fid
+                busy = True
+                t0 = time.time()
+                with self.infer_lock:
+                    result = self.model.predict(frame, device=self.device,
+                                                quantize=16 if self.use_gpu else None,
+                                                conf=0.4, verbose=False)[0]
+                dt = max(time.time() - t0, 1e-3)
+                out = result.plot()
+                ok, buf = cv2.imencode(".jpg", out, [cv2.IMWRITE_JPEG_QUALITY, 80])
+                counts = Counter(self.names[int(c)] for c in result.boxes.cls)
+                with self.lock:
+                    if ok:
+                        st["jpeg"], st["jid"] = buf.tobytes(), st["jid"] + 1
+                    st["fps"] = 0.9 * st["fps"] + 0.1 * (1 / dt) if st["fps"] else 1 / dt
+                    st["counts"] = dict(counts)
+                self.last_active = time.time()
+            time.sleep(0.005 if busy else 0.2)
+
+    def latest(self, cam_id):
+        with self.lock:
+            st = self.cams[cam_id]
+            return st["jpeg"], st["jid"]
+
+    def idle(self):
+        return (all(c["viewers"] == 0 for c in self.cams.values())
+                and time.time() - self.last_active > VIEW_IDLE_SEC)
+
+    def stop(self):
+        self.alive = False
+        try:
+            del self.model
+            if self.use_gpu:
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
+
+
+view_runners: dict[str, ModelRunner] = {}
+view_lock = threading.Lock()
+
+
+def valid_model_name(name):
+    return name == MODEL_NAME or (bool(MODEL_RE.match(name)) and (MODELS_DIR / name).exists())
+
+
+def get_runner(name) -> ModelRunner:
+    if ROLE != "source":
+        raise HTTPException(404, "tampilan model hanya tersedia di laptop sumber")
+    if not valid_model_name(name):
+        raise HTTPException(404, f"model tidak ada: {name}")
+    with view_lock:
+        r = view_runners.get(name)
+        if r:
+            return r
+        if len(view_runners) >= MAX_VIEW_MODELS:
+            raise HTTPException(503, f"kapasitas penuh: maks {MAX_VIEW_MODELS} model berbeda bisa "
+                                     f"berjalan bersamaan di laptop ini. Pakai model yang sudah "
+                                     f"berjalan, atau tunggu salah satu selesai.")
+        try:
+            r = ModelRunner(name)
+        except Exception as e:
+            raise HTTPException(400, f"gagal memuat model: {e}")
+        view_runners[name] = r
+        return r
+
+
+def view_reaper():
+    """Bebaskan GPU: buang runner yang tak ada penontonnya lagi."""
+    while True:
+        time.sleep(15)
+        with view_lock:
+            for n in [n for n, r in view_runners.items() if r.idle()]:
+                view_runners.pop(n).stop()
+
+
+if ROLE == "source":
+    threading.Thread(target=view_reaper, daemon=True).start()
+
+
 def node_heartbeat():
     """Mode node: lapor ke sumber tiap 10 dtk supaya muncul di daftar perangkat dosen."""
     while True:
@@ -524,6 +645,71 @@ def list_cameras():
              "lenses": [{"id": l["id"], "name": l.get("name", l["id"]), "stream": l["stream"]}
                         for l in c.lenses]}
             for c in cameras.values()]
+
+
+# --------- tampilan model peserta lewat link (/m): model independen, tanpa install di perangkat ---
+
+@app.get("/api/view/models")
+def view_models():
+    """Daftar model + kamera untuk halaman /m, plus kapasitas model dan yang sedang berjalan."""
+    return {"models": yolo.list_models(), "cameras": list_cameras(),
+            "max": MAX_VIEW_MODELS, "active": sorted(view_runners.keys())}
+
+
+@app.get("/api/view/{model}/cameras/{cam_id}/frame.jpg")
+def view_frame(model: str, cam_id: str):
+    get_cam(cam_id)
+    r = get_runner(model)
+    r.touch(cam_id)
+    jpeg, _ = r.latest(cam_id)
+    if jpeg is None:
+        raise HTTPException(503, "belum ada frame (model baru dimuat, coba sebentar lagi)")
+    return Response(jpeg, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/view/{model}/cameras/{cam_id}/stream.mjpeg")
+async def view_mjpeg(model: str, cam_id: str):
+    get_cam(cam_id)
+    r = get_runner(model)
+    st = r.cams[cam_id]
+
+    async def gen():
+        st["viewers"] += 1
+        r.last_active = time.time()
+        try:
+            last = 0
+            while True:
+                jpeg, jid = r.latest(cam_id)
+                if jpeg is None or jid == last:
+                    await asyncio.sleep(0.02)
+                    continue
+                last = jid
+                yield (b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: "
+                       + str(len(jpeg)).encode() + b"\r\n\r\n" + jpeg + b"\r\n")
+        finally:
+            st["viewers"] -= 1
+
+    return StreamingResponse(gen(), media_type="multipart/x-mixed-replace; boundary=frame",
+                             headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/view/{model}/cameras/{cam_id}/counts")
+def view_counts(model: str, cam_id: str):
+    get_cam(cam_id)
+    r = get_runner(model)
+    r.touch(cam_id)
+    with r.lock:
+        st = r.cams[cam_id]
+        return {"counts": st["counts"], "fps": round(st["fps"], 1)}
+
+
+@app.get("/m")
+def guest_page():
+    """Halaman tamu: peserta pilih kamera + model sendiri, lihat stream dengan modelnya.
+    Model berjalan di laptop sumber ini, jadi perangkat peserta tak perlu install apa pun."""
+    if ROLE != "source":
+        raise HTTPException(404, "halaman ini hanya di laptop sumber")
+    return FileResponse(BASE_DIR / "guest.html")
 
 
 # --------- registry peserta (mode sumber): daftar perangkat node yang bisa dipantau dosen ---------
@@ -787,9 +973,13 @@ if __name__ == "__main__":
         print("Mode SUMBER (punya akun Xiaomi + go2rtc; perangkat lain bisa ikut streamnya)")
     print(f"Kamera: {', '.join(f'{c['id']} ({c['stream']})' for c in CAMERA_CONFIGS)}")
     print(f"Dashboard: http://localhost:{PORT}")
+    if ROLE == "source":
+        print(f"Link model peserta (buka di browser, tanpa install): http://localhost:{PORT}/m "
+              f"(maks {MAX_VIEW_MODELS} model berbeda bersamaan)")
     if HOST == "0.0.0.0":
         for url in lan_urls():
-            print(f"  di Wi-Fi yang sama: {url}")
+            print(f"  di Wi-Fi yang sama: {url}" + ("  |  model peserta: " + url + "/m"
+                                                    if ROLE == "source" else ""))
     if not DIST_DIR.exists():
         print("dashboard/dist belum ada. Jalankan 'npm run build' di folder dashboard, "
               "atau 'npm run dev' untuk mode pengembangan (http://localhost:5173).")
