@@ -24,6 +24,8 @@ if "OPENCV_FFMPEG_LOGLEVEL" not in os.environ:
 import asyncio
 import json
 import re
+import shutil
+import socket
 import threading
 import time
 import urllib.request
@@ -33,7 +35,7 @@ from pathlib import Path
 
 import cv2
 import torch
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from miio import MiotDevice
@@ -46,13 +48,43 @@ BASE_DIR = Path(__file__).resolve().parent
 SNAPSHOT_DIR = BASE_DIR / "detections"
 DIST_DIR = BASE_DIR / "dashboard" / "dist"
 CAMERAS_FILE = BASE_DIR / "cameras.json"
+MODELS_DIR = BASE_DIR / "models"           # model YOLO yang diunggah peserta (.pt)
 SNAPSHOT_DIR.mkdir(exist_ok=True)
+MODELS_DIR.mkdir(exist_ok=True)
 
 GO2RTC_API = os.environ.get("GO2RTC_API", "http://127.0.0.1:1984")
 GO2RTC_RTSP = os.environ.get("GO2RTC_RTSP", "rtsp://127.0.0.1:8554")
 MODEL_NAME = os.environ.get("YOLO_MODEL", "yolo11n.pt")
 PORT = int(os.environ.get("DASHBOARD_PORT", "8765"))
+# Default 0.0.0.0 supaya bisa diakses perangkat lain di Wi-Fi yang sama (mode lab).
+# Set DASHBOARD_HOST=127.0.0.1 kalau hanya mau diakses dari laptop ini.
+HOST = os.environ.get("DASHBOARD_HOST", "0.0.0.0")
+MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\.pt$")   # nama file model yang aman
+MAX_MODEL_MB = int(os.environ.get("MAX_MODEL_MB", "300"))
 ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+
+
+def lan_urls():
+    """Alamat http yang bisa dibuka perangkat lain di jaringan yang sama. IP utama di depan."""
+    ips, primary = [], None
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("8.8.8.8", 80))          # tidak mengirim paket; hanya memilih interface
+        primary = s.getsockname()[0]
+        s.close()
+    except Exception:
+        pass
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ips.append(info[4][0])
+    except Exception:
+        pass
+    seen, out = set(), []
+    for ip in ([primary] if primary else []) + sorted(ips):
+        if ip and ip not in seen and not ip.startswith(("127.", "169.254.")):
+            seen.add(ip)
+            out.append(f"http://{ip}:{PORT}")
+    return out
 
 
 # ------------------------------------------------------------ konfigurasi
@@ -192,10 +224,32 @@ class SharedYolo:
         self.use_gpu = torch.cuda.is_available()
         self.device = 0 if self.use_gpu else "cpu"
         self.device_name = torch.cuda.get_device_name(0) if self.use_gpu else "CPU"
-        self.model = YOLO(MODEL_NAME)
+        self.model_name = MODEL_NAME
+        self.model = YOLO(self._resolve(MODEL_NAME))
         self.names = self.model.names
         self.config = YoloConfig()
         self.lock = threading.Lock()
+
+    @staticmethod
+    def _resolve(name):
+        """Model yang diunggah -> file di models/. Nama bawaan (yolo11n.pt) -> diunduh ultralytics."""
+        p = MODELS_DIR / name
+        return str(p) if p.exists() else name
+
+    def switch_model(self, name):
+        """Ganti model aktif. Memuat model baru sambil mengunci inferensi (beberapa detik)."""
+        model = YOLO(self._resolve(name))      # muat dulu; kalau gagal, model lama tetap dipakai
+        with self.lock:
+            self.model, self.names, self.model_name = model, model.names, name
+
+    def list_models(self):
+        out = [{"name": MODEL_NAME, "active": self.model_name == MODEL_NAME, "builtin": True, "size": 0}]
+        for p in sorted(MODELS_DIR.glob("*.pt")):
+            if p.name == MODEL_NAME:
+                continue
+            out.append({"name": p.name, "active": self.model_name == p.name,
+                        "builtin": False, "size": p.stat().st_size})
+        return out
 
     def class_ids(self):
         if not self.config.classes:
@@ -386,11 +440,17 @@ def system():
     streams = go2rtc_streams()
     return {
         "go2rtc": {"running": streams is not None},
-        "yolo": {"device": yolo.device_name, "gpu": yolo.use_gpu, "model": MODEL_NAME,
+        "yolo": {"device": yolo.device_name, "gpu": yolo.use_gpu, "model": yolo.model_name,
                  "enabled": yolo.config.enabled},
         "cameras": [c.summary(streams) for c in cameras.values()],
         "time": time.time() * 1000,
     }
+
+
+@app.get("/api/access")
+def access():
+    """Alamat yang bisa dibuka perangkat lain di Wi-Fi yang sama (untuk dibagikan di lab)."""
+    return {"urls": lan_urls(), "port": PORT}
 
 
 @app.get("/api/cameras/{cam_id}/state")
@@ -492,8 +552,8 @@ def take_snapshot(cam_id: str):
 
 @app.get("/api/yolo")
 def yolo_state():
-    return {"config": yolo.config, "device": yolo.device_name, "model": MODEL_NAME,
-            "class_names": sorted(yolo.names.values())}
+    return {"config": yolo.config, "device": yolo.device_name, "model": yolo.model_name,
+            "models": yolo.list_models(), "class_names": sorted(yolo.names.values())}
 
 
 @app.put("/api/yolo")
@@ -504,6 +564,65 @@ def yolo_update(cfg: YoloConfig):
         raise HTTPException(400, f"kelas tidak dikenal: {unknown}")
     yolo.config = cfg
     return yolo_state()
+
+
+class ModelName(BaseModel):
+    name: str
+
+
+@app.put("/api/yolo/model")
+def yolo_set_model(body: ModelName):
+    """Ganti model aktif (nama bawaan atau nama file yang sudah diunggah)."""
+    if body.name != MODEL_NAME and not (MODELS_DIR / body.name).exists():
+        raise HTTPException(404, f"model tidak ada: {body.name}")
+    try:
+        yolo.switch_model(body.name)
+    except Exception as e:
+        raise HTTPException(400, f"gagal memuat model: {e}")
+    return yolo_state()
+
+
+@app.post("/api/yolo/models")
+async def yolo_upload_model(file: UploadFile = File(...)):
+    """Unggah model YOLO (.pt) hasil training. Langsung tersedia untuk dipilih.
+    Catatan: file .pt memuat kode saat dibaca — hanya unggah model yang dipercaya."""
+    name = Path(file.filename or "").name
+    if not MODEL_RE.match(name):
+        raise HTTPException(400, "nama file harus .pt (huruf/angka/._- , maks 64 karakter)")
+    dest = MODELS_DIR / name
+    tmp = MODELS_DIR / f"{name[:-3]}__uploading.pt"   # tetap berakhiran .pt agar bisa divalidasi
+    size = 0
+    limit = MAX_MODEL_MB * 1024 * 1024
+    try:
+        with tmp.open("wb") as f:
+            while chunk := await file.read(1 << 20):
+                size += len(chunk)
+                if size > limit:
+                    raise HTTPException(413, f"model terlalu besar (maks {MAX_MODEL_MB} MB)")
+                f.write(chunk)
+        try:
+            YOLO(str(tmp))                      # validasi: benar-benar model YOLO yang bisa dimuat
+        except HTTPException:
+            raise
+        except Exception as e:
+            raise HTTPException(400, f"bukan model YOLO yang valid: {e}")
+        tmp.replace(dest)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return {"name": name, "models": yolo.list_models()}
+
+
+@app.delete("/api/yolo/models/{name}")
+def yolo_delete_model(name: str):
+    if name == MODEL_NAME:
+        raise HTTPException(400, "model bawaan tidak bisa dihapus")
+    if name == yolo.model_name:
+        raise HTTPException(400, "model sedang dipakai; ganti model dulu")
+    path = (MODELS_DIR / name).resolve()
+    if path.parent != MODELS_DIR.resolve() or path.suffix != ".pt" or not path.exists():
+        raise HTTPException(404, "model tidak ditemukan")
+    path.unlink()
+    return {"ok": True, "models": yolo.list_models()}
 
 
 def parse_snapshot(p: Path):
@@ -561,7 +680,10 @@ if __name__ == "__main__":
 
     print(f"Kamera: {', '.join(f'{c['id']} ({c['stream']})' for c in CAMERA_CONFIGS)}")
     print(f"Dashboard: http://localhost:{PORT}")
+    if HOST == "0.0.0.0":
+        for url in lan_urls():
+            print(f"  di Wi-Fi yang sama: {url}")
     if not DIST_DIR.exists():
         print("dashboard/dist belum ada. Jalankan 'npm run build' di folder dashboard, "
               "atau 'npm run dev' untuk mode pengembangan (http://localhost:5173).")
-    uvicorn.run(app, host="127.0.0.1", port=PORT, log_level="warning")
+    uvicorn.run(app, host=HOST, port=PORT, log_level="warning")

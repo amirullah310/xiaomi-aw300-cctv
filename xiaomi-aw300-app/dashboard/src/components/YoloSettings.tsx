@@ -1,9 +1,131 @@
-import { useEffect, useState } from 'react'
-import { BrainCircuit, Check, Loader2 } from 'lucide-react'
+import { useEffect, useRef, useState } from 'react'
+import { BrainCircuit, Check, Cpu, Loader2, Trash2, Upload } from 'lucide-react'
 import { api } from '../api'
 import type { YoloConfig, YoloState } from '../api'
 import { QUICK_CLASSES, label } from '../labels'
 import { Button, Card, CardHeader, Toggle, cx, useToast } from './ui'
+
+function fmtSize(bytes: number) {
+  if (!bytes) return ''
+  const mb = bytes / 1024 / 1024
+  return mb >= 1 ? `${mb.toFixed(0)} MB` : `${(bytes / 1024).toFixed(0)} KB`
+}
+
+/** Pilih model YOLO aktif dan unggah model hasil training (.pt). */
+function ModelPicker({ yolo, onChange }: { yolo: YoloState; onChange: (s: YoloState) => void }) {
+  const [busy, setBusy] = useState<string | null>(null) // nama model yang sedang diproses
+  const fileRef = useRef<HTMLInputElement>(null)
+  const toast = useToast()
+
+  const pick = async (name: string) => {
+    if (name === yolo.model || busy) return
+    setBusy(name)
+    try {
+      onChange(await api.setModel(name))
+      toast('good', `Model aktif: ${name}`)
+    } catch (e) {
+      toast('critical', `Gagal ganti model: ${(e as Error).message}`)
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  const upload = async (file: File) => {
+    setBusy(file.name)
+    try {
+      const r = await api.uploadModel(file)
+      toast('good', `Model diunggah: ${r.name}`)
+      await pick(r.name) // langsung pakai model yang baru diunggah
+    } catch (e) {
+      toast('critical', `Upload gagal: ${(e as Error).message}`)
+      setBusy(null)
+    }
+  }
+
+  const remove = async (name: string) => {
+    setBusy(name)
+    try {
+      const r = await api.deleteModel(name)
+      onChange({ ...yolo, models: r.models })
+      toast('good', `Model dihapus: ${name}`)
+    } catch (e) {
+      toast('critical', `Gagal menghapus: ${(e as Error).message}`)
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  return (
+    <div className="space-y-2 rounded-xl border border-line bg-black/20 p-4">
+      <div className="flex items-center justify-between">
+        <div className="flex items-center gap-2 text-sm font-medium">
+          <Cpu className="size-4 text-accent" /> Model YOLO
+        </div>
+        <button
+          onClick={() => fileRef.current?.click()}
+          disabled={!!busy}
+          className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-white/5 px-2.5 py-1 text-xs font-medium hover:bg-white/10 disabled:opacity-50"
+        >
+          <Upload className="size-3.5" /> Unggah .pt
+        </button>
+        <input
+          ref={fileRef}
+          type="file"
+          accept=".pt"
+          className="hidden"
+          onChange={(e) => {
+            const f = e.target.files?.[0]
+            if (f) upload(f)
+            e.target.value = ''
+          }}
+        />
+      </div>
+
+      <div className="space-y-1">
+        {yolo.models.map((m) => {
+          const active = m.name === yolo.model
+          return (
+            <div
+              key={m.name}
+              className={cx(
+                'flex items-center gap-2 rounded-lg border px-2.5 py-1.5 text-sm',
+                active ? 'border-accent bg-accent-soft' : 'border-line',
+              )}
+            >
+              <button
+                onClick={() => pick(m.name)}
+                disabled={!!busy}
+                className="flex min-w-0 flex-1 items-center gap-2 text-left disabled:opacity-60"
+              >
+                {busy === m.name ? (
+                  <Loader2 className="size-4 shrink-0 animate-spin text-accent" />
+                ) : active ? (
+                  <Check className="size-4 shrink-0 text-accent" />
+                ) : (
+                  <span className="size-4 shrink-0" />
+                )}
+                <span className="truncate text-ink">{m.name}</span>
+                {m.builtin && <span className="shrink-0 text-[11px] text-muted">bawaan</span>}
+                {!!m.size && <span className="shrink-0 text-[11px] text-muted tabular">{fmtSize(m.size)}</span>}
+              </button>
+              {!m.builtin && !active && (
+                <button
+                  onClick={() => remove(m.name)}
+                  disabled={!!busy}
+                  title="Hapus model"
+                  className="shrink-0 rounded p-1 text-ink-2 hover:bg-white/10 hover:text-critical disabled:opacity-50"
+                >
+                  <Trash2 className="size-3.5" />
+                </button>
+              )}
+            </div>
+          )
+        })}
+      </div>
+      <p className="text-[11px] text-muted">Hanya unggah model dari sumber yang dipercaya — file .pt menjalankan kode saat dimuat.</p>
+    </div>
+  )
+}
 
 export function YoloSettings({ yolo, onChange }: { yolo: YoloState | null; onChange: (s: YoloState) => void }) {
   const [draft, setDraft] = useState<YoloConfig | null>(null)
@@ -63,6 +185,10 @@ export function YoloSettings({ yolo, onChange }: { yolo: YoloState | null; onCha
           />
         }
       />
+
+      <div className="px-5 pb-4 pt-1">
+        <ModelPicker yolo={yolo} onChange={onChange} />
+      </div>
 
       <div className={cx('space-y-5 px-5 pb-5', !draft.enabled && 'opacity-50')}>
         <div>

@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import type { System } from '../api'
+import { ShareButton } from './ShareDialog'
 import { StatusPill } from './ui'
 
 export function Header({ system, error }: { system: System | null; error: string | null }) {
@@ -50,10 +51,13 @@ export function Header({ system, error }: { system: System | null; error: string
           )}
         </div>
 
-        <div className="text-right leading-tight tabular">
-          <div className="text-sm font-semibold">{now.toLocaleTimeString('id-ID')}</div>
-          <div className="text-xs text-muted">
-            {now.toLocaleDateString('id-ID', { weekday: 'long', day: 'numeric', month: 'long' })}
+        <div className="flex items-center gap-4">
+          <ShareButton />
+          <div className="text-right leading-tight tabular">
+            <div className="text-sm font-semibold">{now.toLocaleTimeString('id-ID')}</div>
+            <div className="text-xs text-muted">
+              {now.toLocaleDateString('id-ID', { weekday: 'long', day: 'numeric', month: 'long' })}
+            </div>
           </div>
         </div>
       </div>

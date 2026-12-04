@@ -89,6 +89,30 @@ xiaomi-aw300-app\start_dashboard.bat
 
 Lalu buka `http://localhost:8765`.
 
+## Mode lab: banyak perangkat menonton lewat Wi-Fi
+
+Satu laptop jadi **server** (pegang akun Xiaomi + go2rtc + YOLO). Peserta lain **tidak perlu akun,
+tidak perlu aplikasi** — cukup satu Wi-Fi dengan laptop, lalu buka dashboard di browser.
+
+1. Jalankan server seperti biasa. Server otomatis terbuka ke jaringan (`DASHBOARD_HOST=0.0.0.0`).
+   Agar hanya bisa diakses dari laptop ini, set `DASHBOARD_HOST=127.0.0.1`.
+2. Klik **Bagikan** di kanan atas dashboard → muncul **QR code + alamat** (mis.
+   `http://10.113.19.149:8765`). Peserta pindai QR / ketik alamat itu di browser mereka.
+3. Semua penonton berbagi satu stream dari kamera (encoding satu kali), jadi banyak perangkat aman.
+
+Catatan: fitur **Bicara** (mikrofon) hanya aktif dari `http://localhost` atau HTTPS, jadi tidak jalan
+dari perangkat lain lewat IP. Menonton dan mendengar tetap bisa.
+
+### Upload model YOLO (hasil training)
+
+Di panel **Deteksi YOLO → Model YOLO**, klik **Unggah .pt** untuk menambah model hasil training,
+lalu pilih model mana yang dipakai semua kamera. Model tersimpan di `xiaomi-aw300-app/models/`.
+
+> Peringatan: file `.pt` menjalankan kode saat dimuat, dan di mode lab siapa pun di Wi-Fi bisa
+> mengunggah. Hanya jalankan di jaringan tepercaya, dan hanya terima model dari sumber yang dipercaya.
+
 ## Keamanan
 
 File berikut berisi kredensial dan **tidak di-commit** (sudah ada di `.gitignore`): `.env`, `cameras.json`, `tokens.json`, `go2rtc.yaml`. Jangan bagikan token MIoT atau string `V1:...` milik go2rtc.
+
+Model yang diunggah (`models/*.pt`) juga tidak di-commit.

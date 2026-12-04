@@ -5,6 +5,10 @@
 #   pip install --no-deps python-miio
 opencv-python
 netifaces-plus
+# server dashboard (FastAPI). python-multipart dibutuhkan untuk upload model YOLO.
+fastapi
+uvicorn
+python-multipart
 # dependensi python-miio 0.5.12 (selain netifaces)
 PyYAML>=5,<7
 android_backup>=0,<1
