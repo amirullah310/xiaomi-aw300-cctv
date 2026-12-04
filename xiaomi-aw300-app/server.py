@@ -1093,8 +1093,8 @@ if __name__ == "__main__":
               f"http://localhost:{PORT}/w")
     if HOST == "0.0.0.0":
         for url in lan_urls():
-            print(f"  di Wi-Fi yang sama: {url}" + ("  |  model peserta: " + url + "/m"
-                                                    if ROLE == "source" else ""))
+            extra = f"  |  model peserta: {url}/m  |  deteksi di browser: {url}/w" if ROLE == "source" else ""
+            print(f"  di Wi-Fi yang sama: {url}{extra}")
     if not DIST_DIR.exists():
         print("dashboard/dist belum ada. Jalankan 'npm run build' di folder dashboard, "
               "atau 'npm run dev' untuk mode pengembangan (http://localhost:5173).")
