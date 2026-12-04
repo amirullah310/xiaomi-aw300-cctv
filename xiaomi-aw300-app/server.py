@@ -770,47 +770,49 @@ async def raw_mjpeg(cam_id: str):
 web_export_lock = threading.Lock()
 
 
-def ensure_onnx(name: str):
-    """Pastikan ada versi .onnx (+ sidecar .json berisi nama kelas). Export sekali, lalu di-cache."""
+WEB_IMGSZ = {320, 416, 512, 640}   # ukuran input yg diizinkan (kelipatan 32); kecil = cepat
+
+
+def ensure_onnx(name: str, imgsz: int = 640):
+    """Pastikan ada .onnx untuk ukuran ini (+ sidecar .json nama kelas). Export sekali, lalu di-cache.
+    Ukuran lebih kecil = inferensi di browser lebih cepat (akurasi objek kecil turun)."""
     if not valid_model_name(name):
         raise HTTPException(404, f"model tidak ada: {name}")
+    if imgsz not in WEB_IMGSZ:
+        raise HTTPException(400, f"imgsz harus salah satu dari {sorted(WEB_IMGSZ)}")
     stem = name[:-3] if name.endswith(".pt") else name
-    onnx_path = WEB_MODELS_DIR / f"{stem}.onnx"
-    meta_path = WEB_MODELS_DIR / f"{stem}.json"
+    onnx_path = WEB_MODELS_DIR / f"{stem}__{imgsz}.onnx"
+    meta_path = WEB_MODELS_DIR / f"{stem}__{imgsz}.json"
     if onnx_path.exists() and meta_path.exists():
         return onnx_path, meta_path
     with web_export_lock:
         if not (onnx_path.exists() and meta_path.exists()):
             m = YOLO(SharedYolo._resolve(name))
-            out = Path(m.export(format="onnx", imgsz=640, opset=12, simplify=True, dynamic=False))
+            out = Path(m.export(format="onnx", imgsz=imgsz, opset=12, simplify=True, dynamic=False))
             out.replace(onnx_path)
             meta_path.write_text(json.dumps({
                 "names": {int(k): v for k, v in m.names.items()},
-                "imgsz": 640, "model": name,
+                "imgsz": imgsz, "model": name,
             }), encoding="utf-8")
     return onnx_path, meta_path
 
 
 @app.get("/api/web-models")
 def web_models():
-    """Model yang bisa dipakai di browser. 'ready' = sudah dikonversi ke ONNX."""
-    out = []
-    for m in yolo.list_models():
-        stem = m["name"][:-3] if m["name"].endswith(".pt") else m["name"]
-        out.append({"name": m["name"], "builtin": m["builtin"],
-                    "ready": (WEB_MODELS_DIR / f"{stem}.onnx").exists()})
-    return {"models": out, "cameras": list_cameras()}
+    """Model yang bisa dipakai di browser, plus ukuran input yang tersedia (kecil=cepat)."""
+    out = [{"name": m["name"], "builtin": m["builtin"]} for m in yolo.list_models()]
+    return {"models": out, "cameras": list_cameras(), "sizes": sorted(WEB_IMGSZ)}
 
 
 @app.get("/api/web-models/{name}/meta.json")
-def web_model_meta(name: str):
-    _, meta = ensure_onnx(name)
+def web_model_meta(name: str, imgsz: int = 640):
+    _, meta = ensure_onnx(name, imgsz)
     return json.loads(meta.read_text(encoding="utf-8"))
 
 
 @app.get("/api/web-models/{name}/model.onnx")
-def web_model_onnx(name: str):
-    onnx_path, _ = ensure_onnx(name)
+def web_model_onnx(name: str, imgsz: int = 640):
+    onnx_path, _ = ensure_onnx(name, imgsz)
     return FileResponse(onnx_path, media_type="application/octet-stream",
                         headers={"Cache-Control": "no-store"})
 

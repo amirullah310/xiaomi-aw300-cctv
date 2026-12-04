@@ -165,10 +165,13 @@ WebAssembly). Host **tidak** ikut menghitung YOLO, jadi tetap ringan berapa pun 
    - Deep link: `http://IP-SUMBER:8765/w?cam=aw300&model=rokok.pt`.
 3. Host hanya mengirim frame **mentah** (`/api/raw/...`), tidak ada anotasi/YOLO dari host.
 
-> **Kecepatan (jujur).** Inferensi di browser pakai WASM, jadi **lebih lambat** dari YOLO biasa —
-> di laptop kira-kira beberapa fps, **di HP lebih lambat lagi**. Cocok untuk deteksi yang tak perlu
-> fps tinggi (rokok, kendaraan, dsb.). Aset onnxruntime-web disertakan di `webyolo/ort/` supaya
-> jalan **tanpa internet** di lab.
+> **Kecepatan (jujur).** Inferensi di browser pakai WASM, jadi **lebih lambat** dari YOLO biasa.
+> Ada pilihan **Kecepatan** (ukuran input): **Cepat 320 / Sedang 416 / Tinggi 512 / Akurat 640** —
+> makin kecil makin cepat (akurasi objek kecil turun). Patokan kasar (CPU lambat): 320 ≈ 3.5× lebih
+> cepat dari 640. Aset onnxruntime-web disertakan di `webyolo/ort/` supaya jalan **tanpa internet**.
+>
+> Mau jauh lebih cepat? **WebGPU** bisa, tapi hanya aktif di *secure context* (HTTPS/localhost),
+> sedangkan siswa akses lewat `http://IP` — jadi WebGPU perlu HTTPS dulu (belum diaktifkan).
 
 Perbandingan:
 

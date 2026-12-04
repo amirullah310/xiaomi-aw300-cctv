@@ -51,6 +51,7 @@
   <div class="controls">
     <div class="field"><label for="cam">Kamera</label><select id="cam"></select></div>
     <div class="field"><label for="model">Model (jalan di perangkat ini)</label><select id="model"></select></div>
+    <div class="field"><label for="size">Kecepatan</label><select id="size"></select></div>
     <button class="primary" id="go" disabled>Mulai deteksi</button>
     <button id="stop" disabled>Berhenti</button>
     <label class="filebtn" title="Unggah model .pt Anda; dikonversi otomatis">Unggah model (.pt)
@@ -81,7 +82,8 @@ const qs = new URLSearchParams(location.search);
 ort.env.wasm.wasmPaths = '/webyolo/ort/';
 ort.env.wasm.numThreads = 1;   // 1 thread: tak perlu COOP/COEP, jalan di semua browser/HP
 
-let session = null, curModel = null, running = false, names = {}, imgsz = 640, nc = 0, na = 0;
+let session = null, curModel = null, curSize = null, running = false, names = {}, imgsz = 640, nc = 0, na = 0;
+const SIZE_LABEL = { 320:'Cepat (320)', 416:'Sedang (416)', 512:'Tinggi (512)', 640:'Akurat (640)' };
 const pre = document.createElement('canvas'); pre.width = pre.height = 640; const pctx = pre.getContext('2d', { willReadFrequently: true });
 let fpsEMA = 0, lastT = 0;
 
@@ -97,15 +99,20 @@ async function loadOptions(preModel){
   for(const m of d.models){ const o=document.createElement('option'); o.value=m.name;
     o.textContent=label(m.name)+(m.builtin?' (bawaan)':'')+(m.ready?'':' · perlu konversi'); mSel.appendChild(o); }
   if(keep && d.models.some(m=>m.name===keep)) mSel.value=keep; else if(qs.get('model')) mSel.value=qs.get('model');
+  const sSel=$('size');
+  if(!sSel.options.length){ for(const s of (d.sizes||[640])){ const o=document.createElement('option');
+    o.value=s; o.textContent=SIZE_LABEL[s]||s; sSel.appendChild(o); }
+    sSel.value = qs.get('size') || 416; }   // default 416: imbang cepat vs akurat
 }
 
-async function buildSession(model){
-  $('msg').textContent=`Menyiapkan model "${label(model)}" (konversi + unduh)…`; $('msg').className='msg';
-  const meta = await jget(`/api/web-models/${encodeURIComponent(model)}/meta.json`);
-  names = meta.names || {}; imgsz = meta.imgsz || 640; pre.width=pre.height=imgsz;
-  session = await ort.InferenceSession.create(`/api/web-models/${encodeURIComponent(model)}/model.onnx`,
+async function buildSession(model, size){
+  $('msg').textContent=`Menyiapkan model "${label(model)}" (${SIZE_LABEL[size]||size})…`; $('msg').className='msg';
+  const q = `?imgsz=${size}`;
+  const meta = await jget(`/api/web-models/${encodeURIComponent(model)}/meta.json${q}`);
+  names = meta.names || {}; imgsz = meta.imgsz || size; pre.width=pre.height=imgsz;
+  session = await ort.InferenceSession.create(`/api/web-models/${encodeURIComponent(model)}/model.onnx${q}`,
             { executionProviders:['wasm'] });
-  curModel = model; $('msg').textContent='';
+  curModel = model; curSize = size; $('msg').textContent='';
 }
 
 function letterboxTo(img){
@@ -174,7 +181,7 @@ async function tick(){
       const out=(await session.run({ [session.inputNames[0]]: toTensor() }))[session.outputNames[0]];
       draw(parse(out, lb), lb);
       const now=performance.now(); if(lastT){ const f=1000/(now-lastT); fpsEMA=fpsEMA?0.8*fpsEMA+0.2*f:f; } lastT=now;
-      $('hud').textContent=`${fpsEMA.toFixed(1)} fps · ${curModel?label(curModel):''}`;
+      $('hud').textContent=`${fpsEMA.toFixed(1)} fps · ${curModel?label(curModel):''} @${imgsz}`;
     }catch(e){ $('msg').textContent='Inferensi gagal: '+e.message; $('msg').className='msg err'; running=false; return stopUI(); }
   }
   setTimeout(()=>requestAnimationFrame(tick), 0);
@@ -183,15 +190,16 @@ async function tick(){
 function stopUI(){ running=false; $('go').disabled=false; $('stop').disabled=true; }
 
 async function start(){
-  const cam=$('cam').value, model=$('model').value; if(!cam||!model) return;
+  const cam=$('cam').value, model=$('model').value, size=parseInt($('size').value)||416;
+  if(!cam||!model) return;
   $('go').disabled=true;
-  try{ if(model!==curModel){ session=null; await buildSession(model); } }
+  try{ if(model!==curModel || size!==curSize){ session=null; await buildSession(model, size); } }
   catch(e){ $('msg').textContent='Gagal menyiapkan model: '+e.message; $('msg').className='msg err'; $('go').disabled=false; return; }
   $('placeholder').style.display='none';
   const img=$('raw'); img.style.display='block'; img.src=`/api/raw/${encodeURIComponent(cam)}/stream.mjpeg?t=`+Date.now();
   $('hud').style.display='block';
   running=true; $('stop').disabled=false; lastT=0; fpsEMA=0;
-  history.replaceState(null,'',`/w?cam=${encodeURIComponent(cam)}&model=${encodeURIComponent(model)}`);
+  history.replaceState(null,'',`/w?cam=${encodeURIComponent(cam)}&model=${encodeURIComponent(model)}&size=${size}`);
   requestAnimationFrame(tick);
 }
 
