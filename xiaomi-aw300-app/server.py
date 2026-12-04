@@ -28,6 +28,7 @@ import shutil
 import socket
 import threading
 import time
+import urllib.parse
 import urllib.request
 from collections import Counter, deque
 from datetime import datetime
@@ -54,6 +55,18 @@ MODELS_DIR.mkdir(exist_ok=True)
 
 GO2RTC_API = os.environ.get("GO2RTC_API", "http://127.0.0.1:1984")
 GO2RTC_RTSP = os.environ.get("GO2RTC_RTSP", "rtsp://127.0.0.1:8554")
+
+# Mode lab:
+#   SOURCE kosong  -> "sumber": punya akun Xiaomi + go2rtc, menyajikan stream untuk perangkat lain.
+#   SOURCE diisi   -> "node":  tidak perlu akun; tarik stream dari sumber, jalankan YOLO sendiri.
+#     contoh: set SOURCE_URL=http://10.113.19.149:8765 lalu jalankan server.py
+SOURCE_URL = os.environ.get("SOURCE_URL", "").rstrip("/")
+ROLE = "node" if SOURCE_URL else "source"
+NODE_NAME = os.environ.get("NODE_NAME", socket.gethostname())
+if ROLE == "node":
+    _host = urllib.parse.urlparse(SOURCE_URL).hostname or "127.0.0.1"
+    GO2RTC_RTSP = os.environ.get("GO2RTC_RTSP", f"rtsp://{_host}:8554")  # tarik stream dari go2rtc sumber
+
 MODEL_NAME = os.environ.get("YOLO_MODEL", "yolo11n.pt")
 PORT = int(os.environ.get("DASHBOARD_PORT", "8765"))
 # Default 0.0.0.0 supaya bisa diakses perangkat lain di Wi-Fi yang sama (mode lab).
@@ -100,8 +113,26 @@ def read_env(path=BASE_DIR / ".env"):
     return out
 
 
+def fetch_source_cameras():
+    """Mode node: ambil daftar kamera dari laptop sumber (tanpa akun/token)."""
+    for _ in range(30):
+        try:
+            with urllib.request.urlopen(f"{SOURCE_URL}/api/cameras", timeout=3) as r:
+                cams = json.load(r)
+            if cams:
+                return [{"id": c["id"], "name": c.get("name", c["id"]), "stream": c["stream"],
+                         "lenses": c.get("lenses", [])} for c in cams]
+        except Exception as e:
+            print(f"Menunggu sumber {SOURCE_URL} ... ({e})")
+        time.sleep(2)
+    sys.exit(f"Tidak bisa mengambil daftar kamera dari sumber {SOURCE_URL}. "
+             f"Pastikan laptop sumber menyala dan satu Wi-Fi.")
+
+
 def load_cameras():
     """Baca cameras.json. Kalau belum ada, buat dari .env (setup satu kamera AW300 sebelumnya)."""
+    if ROLE == "node":
+        return fetch_source_cameras()
     if not CAMERAS_FILE.exists():
         env = read_env()
         if not env.get("CAMERA_IP"):
@@ -415,6 +446,25 @@ yolo = SharedYolo()
 cameras: dict[str, CameraWorker] = {c["id"]: CameraWorker(c, yolo) for c in CAMERA_CONFIGS}
 
 
+def node_heartbeat():
+    """Mode node: lapor ke sumber tiap 10 dtk supaya muncul di daftar perangkat dosen."""
+    while True:
+        try:
+            urls = lan_urls()
+            my_url = urls[0] if urls else f"http://127.0.0.1:{PORT}"
+            data = json.dumps({"name": NODE_NAME, "url": my_url, "model": yolo.model_name}).encode()
+            req = urllib.request.Request(f"{SOURCE_URL}/api/nodes", data=data,
+                                         headers={"Content-Type": "application/json"}, method="POST")
+            urllib.request.urlopen(req, timeout=3).read()
+        except Exception:
+            pass
+        time.sleep(10)
+
+
+if ROLE == "node":
+    threading.Thread(target=node_heartbeat, daemon=True).start()
+
+
 def get_cam(cam_id) -> CameraWorker:
     cam = cameras.get(cam_id)
     if not cam:
@@ -435,10 +485,24 @@ def go2rtc_streams():
         return None
 
 
+def stream_catalog():
+    """Nama stream yang tersedia. Sumber: dari go2rtc. Node: dari laptop sumber. None kalau mati."""
+    if ROLE == "node":
+        try:
+            with urllib.request.urlopen(f"{SOURCE_URL}/api/cameras", timeout=2) as r:
+                return {c["stream"] for c in json.load(r)}
+        except Exception:
+            return None
+    return go2rtc_streams()
+
+
 @app.get("/api/system")
 def system():
-    streams = go2rtc_streams()
+    streams = stream_catalog()
     return {
+        "role": ROLE,                       # "source" (punya kamera) / "node" (ikut stream)
+        "source_url": SOURCE_URL or None,
+        "node_name": NODE_NAME,
         "go2rtc": {"running": streams is not None},
         "yolo": {"device": yolo.device_name, "gpu": yolo.use_gpu, "model": yolo.model_name,
                  "enabled": yolo.config.enabled},
@@ -451,6 +515,45 @@ def system():
 def access():
     """Alamat yang bisa dibuka perangkat lain di Wi-Fi yang sama (untuk dibagikan di lab)."""
     return {"urls": lan_urls(), "port": PORT}
+
+
+@app.get("/api/cameras")
+def list_cameras():
+    """Daftar kamera (tanpa akun/token) supaya perangkat node bisa ikut streamnya."""
+    return [{"id": c.id, "name": c.cfg.get("name", c.id), "stream": c.stream,
+             "lenses": [{"id": l["id"], "name": l.get("name", l["id"]), "stream": l["stream"]}
+                        for l in c.lenses]}
+            for c in cameras.values()]
+
+
+# --------- registry peserta (mode sumber): daftar perangkat node yang bisa dipantau dosen ---------
+
+NODES: dict[str, dict] = {}
+NODES_LOCK = threading.Lock()
+
+
+class NodeInfo(BaseModel):
+    name: str
+    url: str
+    model: str = ""
+
+
+@app.post("/api/nodes")
+def register_node(info: NodeInfo):
+    with NODES_LOCK:
+        NODES[info.url] = {"name": info.name, "model": info.model, "last_seen": time.time()}
+    return {"ok": True}
+
+
+@app.get("/api/nodes")
+def list_nodes():
+    """Perangkat peserta yang aktif (heartbeat < 40 dtk). Dosen bisa klik untuk memantau."""
+    now = time.time()
+    with NODES_LOCK:
+        out = [{"name": v["name"], "url": u, "model": v["model"], "age": round(now - v["last_seen"], 1)}
+               for u, v in NODES.items() if now - v["last_seen"] < 40]
+    out.sort(key=lambda n: n["name"].lower())
+    return {"nodes": out}
 
 
 @app.get("/api/cameras/{cam_id}/state")
@@ -678,6 +781,10 @@ if DIST_DIR.exists():
 if __name__ == "__main__":
     import uvicorn
 
+    if ROLE == "node":
+        print(f"Mode NODE -> sumber {SOURCE_URL} (YOLO lokal: {yolo.model_name})")
+    else:
+        print("Mode SUMBER (punya akun Xiaomi + go2rtc; perangkat lain bisa ikut streamnya)")
     print(f"Kamera: {', '.join(f'{c['id']} ({c['stream']})' for c in CAMERA_CONFIGS)}")
     print(f"Dashboard: http://localhost:{PORT}")
     if HOST == "0.0.0.0":

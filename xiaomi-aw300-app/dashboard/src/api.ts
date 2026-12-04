@@ -20,11 +20,17 @@ export type CameraSummary = {
 }
 
 export type System = {
+  role: 'source' | 'node'
+  source_url: string | null
+  node_name: string
   go2rtc: { running: boolean }
   yolo: { device: string; gpu: boolean; model: string; enabled: boolean }
   cameras: CameraSummary[]
   time: number
 }
+
+/** Perangkat peserta yang ikut stream (terlihat oleh sumber/dosen). */
+export type NodeDevice = { name: string; url: string; model: string; age: number }
 
 export type CameraValues = {
   night_vision?: number
@@ -121,6 +127,7 @@ export const api = {
 
 export const paths = {
   access: '/api/access',
+  nodes: '/api/nodes',
   state: (id: string) => `${cam(id)}/state`,
   history: (id: string) => `${cam(id)}/history?minutes=30`,
   snapshots: (id: string | null, limit: number) =>

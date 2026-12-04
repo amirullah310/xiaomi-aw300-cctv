@@ -111,6 +111,29 @@ lalu pilih model mana yang dipakai semua kamera. Model tersimpan di `xiaomi-aw30
 > Peringatan: file `.pt` menjalankan kode saat dimuat, dan di mode lab siapa pun di Wi-Fi bisa
 > mengunggah. Hanya jalankan di jaringan tepercaya, dan hanya terima model dari sumber yang dipercaya.
 
+## Mode node: tiap perangkat jalankan model sendiri
+
+Kalau tiap peserta mau menjalankan model YOLO **sendiri** pada stream kamera yang sama (mis.
+Laptop-A pakai model "rokok", Laptop-C pakai model "kendaraan"), jalankan laptop peserta sebagai
+**node**. Node menarik stream kamera dari laptop **sumber** (lewat RTSP `:8554`), lalu mengolah
+YOLO-nya di perangkat masing-masing — model satu perangkat **tidak** memengaruhi yang lain, dan
+tampilan dosen (sumber) tetap seperti biasa. Node **tidak** butuh akun Xiaomi maupun `go2rtc`.
+
+1. Laptop **sumber** jalan seperti biasa (`start_dashboard.bat`).
+2. Di laptop **peserta**, jalankan:
+   ```bash
+   xiaomi-aw300-app\start_node.bat http://IP-SUMBER:8765  Laptop-A
+   ```
+   Alamat sumber = alamat yang muncul di tombol **Bagikan** pada laptop sumber. Argumen kedua
+   (nama perangkat) opsional; default pakai nama komputer. Dashboard node terbuka di
+   `http://localhost:8766`.
+3. Di dashboard node, buka **Deteksi YOLO → Model YOLO**, unggah/pilih model perangkat itu.
+4. Dosen (di laptop sumber) klik **Perangkat** di kanan atas untuk melihat daftar peserta yang
+   ikut, model yang mereka pakai, dan membuka monitor tiap peserta lewat tautannya.
+
+> Beberapa node bisa jalan di satu Wi-Fi sekaligus; masing-masing pilih port lokal berbeda lewat
+> `DASHBOARD_PORT` kalau di satu laptop dijalankan lebih dari satu.
+
 ## Keamanan
 
 File berikut berisi kredensial dan **tidak di-commit** (sudah ada di `.gitignore`): `.env`, `cameras.json`, `tokens.json`, `go2rtc.yaml`. Jangan bagikan token MIoT atau string `V1:...` milik go2rtc.
