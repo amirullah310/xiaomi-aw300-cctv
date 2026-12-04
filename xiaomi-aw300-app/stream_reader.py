@@ -18,9 +18,20 @@ class LatestFrame:
         self._fps_since = time.time()
         self.lock = threading.Lock()
         self.running = True
+        self._reopen = False
         threading.Thread(target=self._loop, daemon=True).start()
 
+    def set_url(self, url):
+        """Ganti sumber (mis. lensa lain). Frame lama dibuang supaya tidak tampil sebagai sumber baru."""
+        with self.lock:
+            self.url = url
+            self.frame = None
+            self.last_frame_at = 0.0
+        self.fps = 0.0
+        self._reopen = True
+
     def _open(self):
+        self._reopen = False
         while self.running:
             cap = cv2.VideoCapture(self.url, cv2.CAP_FFMPEG)
             if cap.isOpened():
@@ -35,7 +46,14 @@ class LatestFrame:
         cap = self._open()
         fails = 0
         while self.running and cap is not None:
+            if self._reopen:
+                cap.release()
+                cap = self._open()
+                fails = 0
+                continue
             ok, frame = cap.read()
+            if self._reopen:
+                continue  # frame ini masih dari sumber lama
             if not ok:
                 fails += 1
                 if fails > 20:

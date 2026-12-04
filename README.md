@@ -66,12 +66,13 @@ npm install
 npm run build
 ```
 
-Unduh `go2rtc.exe` dari [rilis go2rtc](https://github.com/AlexxIT/go2rtc/releases) dan letakkan di `xiaomi-aw300-app/`. Model `yolo11n.pt` diunduh otomatis saat pertama dipakai.
+Unduh `go2rtc.exe` **v1.10.0 atau lebih baru** dari [rilis go2rtc](https://github.com/AlexxIT/go2rtc/releases) (versi lama tidak bisa menjalankan dua lensa kamera dual bersamaan) dan letakkan di `xiaomi-aw300-app/`. Model `yolo11n.pt` diunduh otomatis saat pertama dipakai.
 
 ## Konfigurasi
 
 1. **go2rtc**: salin `go2rtc.example.yaml` menjadi `go2rtc.yaml`, jalankan `go2rtc.exe`, lalu login akun Xiaomi lewat web UI go2rtc (`http://localhost:1984`).
    > AW300 hanya stabil dengan `subtype=1`. Kualitas lain sering timeout.
+   > Kamera dua lensa (CW100 Dual): buat dua stream, lensa kedua pakai `channel=2`, lalu daftarkan sebagai dua kamera di `cameras.json`. Kalau go2rtc hanya melayani satu sesi, pakai `"lenses"` di satu kamera supaya dashboard menampilkan tombol ganti lensa.
 2. **Token MIoT**: ambil dengan [Xiaomi-cloud-tokens-extractor](https://github.com/PiotrMachowski/Xiaomi-cloud-tokens-extractor), lalu:
    ```bash
    .venv\Scripts\python.exe update_tokens.py tokens.json

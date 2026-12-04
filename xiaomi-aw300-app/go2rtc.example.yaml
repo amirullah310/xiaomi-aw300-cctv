@@ -5,3 +5,7 @@ xiaomi:
 streams:
   # AW300 hanya stabil dengan subtype=1
   aw300_live: xiaomi://<USER_ID>:sg@<IP_KAMERA>?did=<DID>&model=mxiang.camera.mod13&subtype=1
+  # Kamera dua lensa (mis. CW100 Dual): satu stream per lensa (lensa kedua: channel=2).
+  # Butuh go2rtc >= 1.10.0 supaya kedua lensa bisa jalan bersamaan (1.9.x hanya satu sesi).
+  cw100_l: xiaomi://<USER_ID>:sg@<IP_KAMERA>?did=<DID>&model=chuangmi.camera.075ae1
+  cw100_r: xiaomi://<USER_ID>:sg@<IP_KAMERA>?did=<DID>&model=chuangmi.camera.075ae1&channel=2

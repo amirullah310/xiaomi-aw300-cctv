@@ -7,6 +7,9 @@ export type CameraSummary = {
   ip: string
   stream: string
   stream_configured: boolean
+  /** Kamera multi-lensa: lensa yang bisa dipilih (kosong = kamera biasa). */
+  lenses: { id: string; name: string }[]
+  lens: string | null
   online: boolean
   fps: number
   width: number
@@ -85,6 +88,8 @@ export const api = {
     request<CameraState>(`${cam(id)}/props/${name}`, { method: 'PUT', body: JSON.stringify({ value }) }),
   alarm: (id: string, action: 'play' | 'stop') =>
     request<{ ok: boolean }>(`${cam(id)}/alarm/${action}`, { method: 'POST' }),
+  setLens: (id: string, lens: string) =>
+    request<{ lens: string; stream: string }>(`${cam(id)}/lens/${encodeURIComponent(lens)}`, { method: 'PUT' }),
   snapshot: (id: string) => request<{ name: string; url: string }>(`${cam(id)}/snapshot`, { method: 'POST' }),
   setYolo: (cfg: YoloConfig) =>
     request<YoloState>('/api/yolo', { method: 'PUT', body: JSON.stringify(cfg) }),

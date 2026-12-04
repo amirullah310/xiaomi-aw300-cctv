@@ -16,5 +16,26 @@
     "did": "<ID perangkat>",
     "ip": "<IP kamera>",
     "token": "<token>"
+  },
+  {
+    "id": "cw100",
+    "name": "CW100 Dual",
+    "stream": "cw100_l",
+    "model": "chuangmi.camera.075ae1",
+    "did": "<ID perangkat>",
+    "ip": "<IP kamera>",
+    "token": "<token>",
+    "lenses": [
+      {
+        "id": "L",
+        "name": "Kiri",
+        "stream": "cw100_l"
+      },
+      {
+        "id": "R",
+        "name": "Kanan",
+        "stream": "cw100_r"
+      }
+    ]
   }
 ]

@@ -95,6 +95,11 @@ def load_cameras():
         seen.add(c["id"])
         if not c.get("stream"):
             sys.exit(f"cameras.json: kamera {c['id']} belum punya 'stream' (nama stream di go2rtc)")
+        # Kamera multi-lensa yang hanya melayani satu sesi (mis. CW100 Dual): satu tab, lensa dipilih.
+        # "lenses": [{"id": "L", "name": "Kiri", "stream": "cw100_l"}, ...]
+        lenses = c.get("lenses") or []
+        if lenses and not all(l.get("id") and l.get("stream") for l in lenses):
+            sys.exit(f"cameras.json: kamera {c['id']}: tiap lensa butuh 'id' dan 'stream'")
     return cams
 
 
@@ -217,7 +222,11 @@ class CameraWorker:
         self.cfg = cfg
         self.id = cfg["id"]
         self.yolo = yolo
-        self.reader = LatestFrame(f"{GO2RTC_RTSP}/{cfg['stream']}")
+        self.lenses = cfg.get("lenses") or []
+        self.lens = next((l["id"] for l in self.lenses if l["stream"] == cfg["stream"]),
+                         self.lenses[0]["id"] if self.lenses else None)
+        self.stream = next((l["stream"] for l in self.lenses if l["id"] == self.lens), cfg["stream"])
+        self.reader = LatestFrame(f"{GO2RTC_RTSP}/{self.stream}")
         spec = MODEL_PROPS.get(cfg.get("model", ""))
         if spec and cfg.get("ip") and cfg.get("token"):
             self.miot = MiotControl(cfg["ip"], cfg["token"], spec)
@@ -285,6 +294,18 @@ class CameraWorker:
                 last_hist = now
                 self.history.append((now, counts))
 
+    def set_lens(self, lens_id):
+        lens = next((l for l in self.lenses if l["id"] == lens_id), None)
+        if not lens:
+            raise KeyError(lens_id)
+        if lens_id == self.lens:
+            return
+        self.lens, self.stream = lens_id, lens["stream"]
+        with self.lock:
+            self.jpeg, self.counts = None, {}
+            self.jpeg_id += 1
+        self.reader.set_url(f"{GO2RTC_RTSP}/{self.stream}")
+
     def latest_jpeg(self):
         with self.lock:
             return self.jpeg, self.jpeg_id
@@ -321,8 +342,10 @@ class CameraWorker:
             "name": self.cfg.get("name", self.id),
             "model": self.cfg.get("model", ""),
             "ip": self.cfg.get("ip", ""),
-            "stream": self.cfg["stream"],
-            "stream_configured": go2rtc_streams is not None and self.cfg["stream"] in go2rtc_streams,
+            "stream": self.stream,
+            "stream_configured": go2rtc_streams is not None and self.stream in go2rtc_streams,
+            "lenses": [{"id": l["id"], "name": l.get("name", l["id"])} for l in self.lenses],
+            "lens": self.lens,
             "online": self.reader.online,
             "fps": round(self.reader.fps, 1),
             "width": self.width,
@@ -407,6 +430,16 @@ def camera_alarm(cam_id: str, action: str):
         return {"ok": True, "action": action}
     except Exception as e:
         raise HTTPException(502, f"MIoT gagal: {e}")
+
+
+@app.put("/api/cameras/{cam_id}/lens/{lens_id}")
+def camera_lens(cam_id: str, lens_id: str):
+    cam = get_cam(cam_id)
+    try:
+        cam.set_lens(lens_id)
+    except KeyError:
+        raise HTTPException(404, f"lensa tidak dikenal: {lens_id}")
+    return {"lens": cam.lens, "stream": cam.stream}
 
 
 @app.get("/api/cameras/{cam_id}/stream.mjpeg")

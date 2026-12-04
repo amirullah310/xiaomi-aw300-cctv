@@ -3,7 +3,7 @@ import { Camera, Expand, Loader2, ScanEye, VideoOff } from 'lucide-react'
 import { api } from '../api'
 import type { CameraSummary } from '../api'
 import { label } from '../labels'
-import { Button, Card, cx, useToast } from './ui'
+import { Button, Card, Segmented, cx, useToast } from './ui'
 
 /** Video MJPEG satu kamera. `compact` = tampilan kecil untuk grid semua kamera. */
 export function LiveView({
@@ -50,6 +50,26 @@ export function LiveView({
     timer.current = nextFrame(compact ? 2000 : 3000)
   }
 
+  // Ganti lensa (kamera dual yang hanya melayani satu sesi). `switching` = lensa yang sedang
+  // disambungkan; selesai saat server melaporkan lensa itu aktif dan sudah ada frame lagi.
+  const [switching, setSwitching] = useState<string | null>(null)
+  useEffect(() => {
+    if (switching && cam.lens === switching && online) setSwitching(null)
+  }, [switching, cam.lens, online])
+  const changeLens = async (lens: string) => {
+    setSwitching(lens)
+    setLoaded(false)
+    try {
+      await api.setLens(cam.id, lens)
+      setReloadKey((k) => k + 1)
+    } catch (e) {
+      setSwitching(null)
+      toast('critical', `Gagal ganti lensa: ${(e as Error).message}`)
+    }
+  }
+  const lensName = cam.lenses.find((l) => l.id === (switching ?? cam.lens))?.name
+  const showOnline = online && !switching
+
   const snap = async () => {
     setBusy(true)
     try {
@@ -74,15 +94,18 @@ export function LiveView({
           alt={`Live video ${cam.name}`}
           onLoad={onImgLoad}
           onError={onImgError}
-          className={cx('absolute inset-0 size-full object-contain transition-opacity duration-500', loaded && online ? 'opacity-100' : 'opacity-0')}
+          className={cx('absolute inset-0 size-full object-contain transition-opacity duration-500', loaded && showOnline ? 'opacity-100' : 'opacity-0')}
         />
 
-        {(!loaded || !online) && (
+        {(!loaded || !showOnline) && (
           <div className="absolute inset-0 grid place-items-center">
             <div className="flex flex-col items-center gap-3 px-4 text-center text-ink-2">
-              {online ? <Loader2 className="size-8 animate-spin text-accent" /> : <VideoOff className="size-8 text-critical" />}
-              <p className="text-sm">{online ? 'Menyambungkan video…' : 'Video terputus'}</p>
-              {!online && !compact && (
+              {online || switching ? <Loader2 className="size-8 animate-spin text-accent" /> : <VideoOff className="size-8 text-critical" />}
+              <p className="text-sm">
+                {switching ? `Mengganti ke lensa ${lensName ?? switching}…` : online ? 'Menyambungkan video…' : 'Video terputus'}
+              </p>
+              {switching && !compact && <p className="max-w-xs text-xs text-muted">Biasanya 3–10 detik.</p>}
+              {!online && !switching && !compact && (
                 <p className="max-w-xs text-xs text-muted">
                   {cam.stream_configured
                     ? 'Pastikan kamera menyala dan satu jaringan dengan laptop.'
@@ -101,14 +124,30 @@ export function LiveView({
             <span
               className={cx(
                 'inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-[11px] font-bold tracking-wider',
-                online ? 'bg-critical text-white' : 'bg-white/15 text-ink-2',
+                showOnline ? 'bg-critical text-white' : 'bg-white/15 text-ink-2',
               )}
             >
-              <span className={cx('size-1.5 rounded-full bg-white', online && 'pulse-dot')} />
-              {online ? 'LIVE' : 'OFFLINE'}
+              <span className={cx('size-1.5 rounded-full bg-white', showOnline && 'pulse-dot')} />
+              {showOnline ? 'LIVE' : switching ? 'GANTI LENSA' : 'OFFLINE'}
             </span>
-            {compact && <span className="truncate text-sm font-semibold text-white drop-shadow">{cam.name}</span>}
-            {!compact && yoloOn && online && (
+            {compact && (
+              <span className="truncate text-sm font-semibold text-white drop-shadow">
+                {cam.name}
+                {lensName && <span className="font-normal text-ink-2"> · Lensa {lensName}</span>}
+              </span>
+            )}
+            {!compact && cam.lenses.length > 1 && (
+              <div className="pointer-events-auto w-36">
+                <Segmented
+                  label={`Lensa ${cam.name}`}
+                  value={switching ?? cam.lens ?? undefined}
+                  options={cam.lenses.map((l) => ({ value: l.id, label: l.name }))}
+                  onChange={changeLens}
+                  pending={!!switching}
+                />
+              </div>
+            )}
+            {!compact && yoloOn && showOnline && (
               <span className="inline-flex items-center gap-1.5 rounded-md bg-black/50 px-2 py-1 text-[11px] font-medium text-ink backdrop-blur">
                 <ScanEye className="size-3.5 text-accent" /> YOLO {cam.yolo_fps.toFixed(0)} FPS
               </span>
@@ -130,7 +169,7 @@ export function LiveView({
               {cam.width ? `${cam.width}×${cam.height} · ${cam.fps.toFixed(0)} fps` : ''}
             </span>
             <div className="flex gap-2">
-              <Button onClick={snap} disabled={busy || !online} title="Ambil snapshot">
+              <Button onClick={snap} disabled={busy || !showOnline} title="Ambil snapshot">
                 {busy ? <Loader2 className="size-4 animate-spin" /> : <Camera className="size-4" />}
                 Snapshot
               </Button>
