@@ -156,6 +156,7 @@ export function Button({
   disabled,
   title,
   className,
+  pressed,
 }: {
   children: ReactNode
   onClick?: () => void
@@ -163,6 +164,8 @@ export function Button({
   disabled?: boolean
   title?: string
   className?: string
+  /** Tombol on/off: diumumkan ke pembaca layar sebagai aria-pressed. */
+  pressed?: boolean
 }) {
   const styles = {
     ghost: 'border-line bg-white/5 text-ink hover:bg-white/10',
@@ -175,6 +178,7 @@ export function Button({
       onClick={onClick}
       disabled={disabled}
       title={title}
+      aria-pressed={pressed}
       className={cx(
         'inline-flex items-center justify-center gap-2 rounded-xl border px-3 py-2 text-sm font-medium transition',
         styles,

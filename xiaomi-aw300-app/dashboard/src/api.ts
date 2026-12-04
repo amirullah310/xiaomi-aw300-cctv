@@ -88,6 +88,18 @@ export const api = {
     request<CameraState>(`${cam(id)}/props/${name}`, { method: 'PUT', body: JSON.stringify({ value }) }),
   alarm: (id: string, action: 'play' | 'stop') =>
     request<{ ok: boolean }>(`${cam(id)}/alarm/${action}`, { method: 'POST' }),
+  /** Kirim SDP offer WebRTC (audio), terima SDP answer dari go2rtc lewat server. */
+  webrtc: async (id: string, offer: string) => {
+    const res = await fetch(`${cam(id)}/webrtc`, { method: 'POST', headers: { 'Content-Type': 'application/sdp' }, body: offer })
+    if (!res.ok) {
+      let detail = res.statusText
+      try {
+        detail = (await res.json()).detail ?? detail
+      } catch { /* bukan JSON */ }
+      throw new Error(detail)
+    }
+    return res.text()
+  },
   setLens: (id: string, lens: string) =>
     request<{ lens: string; stream: string }>(`${cam(id)}/lens/${encodeURIComponent(lens)}`, { method: 'PUT' }),
   snapshot: (id: string) => request<{ name: string; url: string }>(`${cam(id)}/snapshot`, { method: 'POST' }),

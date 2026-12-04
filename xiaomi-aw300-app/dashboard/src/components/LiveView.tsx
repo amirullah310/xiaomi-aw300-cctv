@@ -1,9 +1,11 @@
 import { useEffect, useRef, useState } from 'react'
-import { Camera, Expand, Loader2, ScanEye, VideoOff } from 'lucide-react'
+import type { ReactNode } from 'react'
+import { Camera, Expand, Loader2, Mic, MicOff, ScanEye, VideoOff, Volume2, VolumeX } from 'lucide-react'
+import { useCameraAudio } from '../useCameraAudio'
 import { api } from '../api'
 import type { CameraSummary } from '../api'
 import { label } from '../labels'
-import { Button, Card, Segmented, cx, useToast } from './ui'
+import { Card, Segmented, cx, useToast } from './ui'
 
 /** Video MJPEG satu kamera. `compact` = tampilan kecil untuk grid semua kamera. */
 export function LiveView({
@@ -69,6 +71,19 @@ export function LiveView({
   }
   const lensName = cam.lenses.find((l) => l.id === (switching ?? cam.lens))?.name
   const showOnline = online && !switching
+
+  // Suara (hanya tampilan detail): dengar audio kamera / bicara lewat speaker kamera.
+  const audio = useCameraAudio(cam.id, compact ? '' : cam.stream)
+  const audioOn = audio.mode !== 'off'
+  useEffect(() => {
+    if (audio.error) toast('critical', `Suara: ${audio.error}`)
+  }, [audio.error, toast])
+  const { mode: audioMode, setMode: setAudioMode } = audio
+  useEffect(() => {
+    if (compact && audioMode !== 'off') setAudioMode('off')
+  }, [compact, audioMode, setAudioMode])
+  const toggleListen = () => audio.setMode(audio.mode === 'off' ? 'listen' : 'off')
+  const toggleTalk = () => audio.setMode(audio.mode === 'talk' ? 'listen' : 'talk')
 
   const snap = async () => {
     setBusy(true)
@@ -136,16 +151,22 @@ export function LiveView({
                 {lensName && <span className="font-normal text-ink-2"> · Lensa {lensName}</span>}
               </span>
             )}
-            {!compact && cam.lenses.length > 1 && (
-              <div className="pointer-events-auto w-36">
-                <Segmented
-                  label={`Lensa ${cam.name}`}
-                  value={switching ?? cam.lens ?? undefined}
-                  options={cam.lenses.map((l) => ({ value: l.id, label: l.name }))}
-                  onChange={changeLens}
-                  pending={!!switching}
-                />
-              </div>
+            {!compact && audioOn && (
+              <span
+                className={cx(
+                  'inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-[11px] font-medium backdrop-blur',
+                  audio.mode === 'talk' ? 'bg-critical/80 text-white' : 'bg-black/50 text-ink',
+                )}
+              >
+                {audio.status === 'connecting' ? (
+                  <Loader2 className="size-3.5 animate-spin" />
+                ) : audio.mode === 'talk' ? (
+                  <Mic className="size-3.5" />
+                ) : (
+                  <Volume2 className="size-3.5 text-accent" />
+                )}
+                {audio.status === 'connecting' ? 'Menyambungkan suara…' : audio.mode === 'talk' ? 'Bicara' : 'Suara'}
+              </span>
             )}
             {!compact && yoloOn && showOnline && (
               <span className="inline-flex items-center gap-1.5 rounded-md bg-black/50 px-2 py-1 text-[11px] font-medium text-ink backdrop-blur">
@@ -162,24 +183,110 @@ export function LiveView({
           </div>
         </div>
 
-        {/* kontrol bawah */}
-        {!compact && (
-          <div className="absolute inset-x-0 bottom-0 flex items-center justify-between gap-2 bg-gradient-to-t from-black/70 to-transparent p-3 opacity-100 transition sm:opacity-0 sm:group-hover:opacity-100 sm:focus-within:opacity-100">
-            <span className="text-xs text-ink-2 tabular">
-              {cam.width ? `${cam.width}×${cam.height} · ${cam.fps.toFixed(0)} fps` : ''}
-            </span>
-            <div className="flex gap-2">
-              <Button onClick={snap} disabled={busy || !showOnline} title="Ambil snapshot">
-                {busy ? <Loader2 className="size-4 animate-spin" /> : <Camera className="size-4" />}
-                Snapshot
-              </Button>
-              <Button onClick={() => box.current?.requestFullscreen()} title="Layar penuh">
-                <Expand className="size-4" />
-              </Button>
-            </div>
-          </div>
+        {/* info resolusi */}
+        {!compact && cam.width > 0 && showOnline && (
+          <span className="pointer-events-none absolute bottom-2 left-3 rounded-md bg-black/50 px-2 py-0.5 text-[11px] text-ink-2 backdrop-blur tabular">
+            {cam.width}×{cam.height} · {cam.fps.toFixed(0)} fps
+          </span>
         )}
       </div>
+
+      {/* baris kontrol seperti Mi Home: selalu terlihat di bawah video */}
+      {!compact && (
+        <div className="flex flex-wrap items-end justify-center gap-x-6 gap-y-3 border-t border-line px-4 py-4 sm:gap-x-10">
+          <RoundButton
+            label={audioOn && audio.mode === 'listen' ? 'Suara on' : 'Suara'}
+            title={audioOn ? 'Matikan suara kamera' : 'Dengarkan suara kamera'}
+            onClick={toggleListen}
+            disabled={!online}
+            active={audioOn}
+            busy={audio.status === 'connecting' && audio.mode === 'listen'}
+            icon={audioOn ? <Volume2 /> : <VolumeX />}
+          />
+          <RoundButton
+            label={audio.mode === 'talk' ? 'Stop bicara' : 'Bicara'}
+            title={audio.mode === 'talk' ? 'Berhenti bicara' : 'Bicara lewat speaker kamera'}
+            onClick={toggleTalk}
+            disabled={!online}
+            active={audio.mode === 'talk'}
+            tone="critical"
+            big
+            busy={audio.status === 'connecting' && audio.mode === 'talk'}
+            icon={audio.mode === 'talk' ? <Mic /> : <MicOff />}
+          />
+          <RoundButton
+            label="Snapshot"
+            title="Ambil snapshot"
+            onClick={snap}
+            disabled={busy || !showOnline}
+            busy={busy}
+            icon={<Camera />}
+          />
+          <RoundButton label="Layar penuh" title="Layar penuh" onClick={() => box.current?.requestFullscreen()} icon={<Expand />} />
+          {cam.lenses.length > 1 && (
+            <div className="flex flex-col items-center gap-1.5">
+              <div className="w-40">
+                <Segmented
+                  label={`Lensa ${cam.name}`}
+                  value={switching ?? cam.lens ?? undefined}
+                  options={cam.lenses.map((l) => ({ value: l.id, label: l.name }))}
+                  onChange={changeLens}
+                  pending={!!switching}
+                />
+              </div>
+              <span className="text-xs text-ink-2">Lensa</span>
+            </div>
+          )}
+        </div>
+      )}
     </Card>
+  )
+}
+
+/** Tombol bulat berlabel ala Mi Home. */
+function RoundButton({
+  icon,
+  label,
+  title,
+  onClick,
+  disabled,
+  active,
+  busy,
+  big,
+  tone = 'accent',
+}: {
+  icon: ReactNode
+  label: string
+  title: string
+  onClick: () => void
+  disabled?: boolean
+  active?: boolean
+  busy?: boolean
+  big?: boolean
+  tone?: 'accent' | 'critical'
+}) {
+  return (
+    <button
+      onClick={onClick}
+      disabled={disabled}
+      title={title}
+      aria-pressed={active}
+      className="group/rb flex flex-col items-center gap-1.5 disabled:cursor-not-allowed disabled:opacity-40"
+    >
+      <span
+        className={cx(
+          'grid place-items-center rounded-full border transition [&>svg]:size-5',
+          big ? 'size-16 [&>svg]:size-7' : 'size-12',
+          active
+            ? tone === 'critical'
+              ? 'border-critical bg-critical text-white'
+              : 'border-accent bg-accent text-white'
+            : 'border-line bg-white/5 text-ink group-hover/rb:bg-white/10 group-enabled/rb:group-hover/rb:border-line-strong',
+        )}
+      >
+        {busy ? <Loader2 className="animate-spin" /> : icon}
+      </span>
+      <span className={cx('text-xs', active ? 'font-medium text-ink' : 'text-ink-2')}>{label}</span>
+    </button>
   )
 }
