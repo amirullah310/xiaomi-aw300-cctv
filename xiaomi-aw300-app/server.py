@@ -36,7 +36,9 @@ from pathlib import Path
 
 import cv2
 import torch
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from urllib.parse import quote
+
+from fastapi import FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from miio import MiotDevice
@@ -901,6 +903,29 @@ def camera_lens(cam_id: str, lens_id: str):
     except KeyError:
         raise HTTPException(404, f"lensa tidak dikenal: {lens_id}")
     return {"lens": cam.lens, "stream": cam.stream}
+
+
+def go2rtc_webrtc(stream: str, offer: bytes) -> str:
+    req = urllib.request.Request(f"{GO2RTC_API}/api/webrtc?src={quote(stream)}", data=offer,
+                                 headers={"Content-Type": "application/sdp"}, method="POST")
+    with urllib.request.urlopen(req, timeout=15) as r:
+        return r.read().decode()
+
+
+@app.post("/api/cameras/{cam_id}/webrtc")
+async def camera_webrtc(cam_id: str, request: Request):
+    """Audio kamera (dengar) dan mikrofon browser ke speaker kamera (bicara) lewat WebRTC go2rtc.
+    Body: SDP offer dari browser; balasan: SDP answer. Memakai stream yang sama dengan video,
+    jadi tidak membuka sesi baru ke kamera."""
+    cam = get_cam(cam_id)
+    offer = await request.body()
+    if not offer.startswith(b"v=0"):
+        raise HTTPException(400, "body harus SDP offer")
+    try:
+        answer = await asyncio.to_thread(go2rtc_webrtc, cam.stream, offer)
+    except Exception as e:
+        raise HTTPException(502, f"go2rtc WebRTC gagal: {e}")
+    return Response(answer, media_type="application/sdp")
 
 
 @app.get("/api/cameras/{cam_id}/stream.mjpeg")
